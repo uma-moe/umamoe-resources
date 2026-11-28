@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -298,6 +299,15 @@ struct ServeArgs {
     /// Purge manifest/current CDN URLs after an automatic refresh.
     #[arg(long, env = "PURGE_ON_REFRESH")]
     purge_on_refresh: bool,
+    /// Optional CSV URL for phone-friendly confirmed banner date updates.
+    #[arg(long, env = "CONFIRMED_BANNER_DATES_URL")]
+    confirmed_banner_dates_url: Option<String>,
+    /// Local path to confirmed banner dates CSV (mounted config file or URL cache).
+    #[arg(long, env = "CONFIRMED_BANNER_DATES_PATH")]
+    confirmed_banner_dates_path: Option<PathBuf>,
+    /// How often the server checks confirmed banner dates for edits.
+    #[arg(long, env = "CONFIRMED_BANNER_DATES_REFRESH_INTERVAL_SECONDS", value_parser = clap::value_parser!(u64).range(1..), default_value_t = 60)]
+    confirmed_banner_dates_refresh_interval_seconds: u64,
     /// Makes this the publishing server: it builds and uploads new game images whenever the game
     /// version changes, and collects news and name translations into the shared store. Set on
     /// one server only: the bucket keeps a single record of what was published.
@@ -337,6 +347,9 @@ impl Default for ServeArgs {
             refresh_interval_seconds: 300,
             early_probe_interval_seconds: 3600,
             purge_on_refresh: false,
+            confirmed_banner_dates_url: None,
+            confirmed_banner_dates_path: None,
+            confirmed_banner_dates_refresh_interval_seconds: 60,
             publish_game_art: false,
             publish_jp_game_art: true,
             jp_resources: true,
@@ -624,6 +637,43 @@ async fn openLocalStore(data_dir: &Path) {
 }
 
 async fn serve(args: ServeArgs) -> Result<()> {
+    let confirmed_banner_dates_url = confirmedBannerDatesUrl(&args).map(ToOwned::to_owned);
+    let confirmed_banner_dates_path = confirmedBannerDatesPath(&args);
+    if let Some(path) = confirmed_banner_dates_path.as_ref() {
+        std::env::set_var("CONFIRMED_BANNER_DATES_PATH", path);
+    }
+
+    let confirmed_dates_refreshed_before_serve = if let (Some(url), Some(path)) = (
+        confirmed_banner_dates_url.as_deref(),
+        confirmed_banner_dates_path.as_ref(),
+    ) {
+        match refreshConfirmedBannerDatesFromUrl(url, path).await {
+            Ok(true) => {
+                info!(
+                    path = %path.display(),
+                    "loaded updated confirmed banner dates before serving"
+                );
+                true
+            }
+            Ok(false) => {
+                info!(
+                    path = %path.display(),
+                    "confirmed banner dates already up to date before serving"
+                );
+                false
+            }
+            Err(error) => {
+                warn!(
+                    error = format!("{error:#}"),
+                    "failed to fetch confirmed banner dates before serving; using cached dates"
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+
     let store_dir = args.data_dir.join(store::LOCAL_FOLDER);
     let store_bucket = store::bucketFromEnv();
     store::open(&store_dir, store_bucket.as_ref(), args.publish_game_art).await;
@@ -646,6 +696,18 @@ async fn serve(args: ServeArgs) -> Result<()> {
                 artifacts = manifest.artifacts.len(),
                 "generated resources before serving"
             );
+        }
+
+        if confirmed_dates_refreshed_before_serve
+            && !(refreshed_before_serve && args.purge_on_refresh)
+        {
+            let manifest = pipeline::read_manifest(&args.data_dir)?;
+            if let Err(error) = cache::purge_manifest_current_urls(&manifest).await {
+                warn!(
+                    error = format!("{error:#}"),
+                    "failed to purge CDN after startup confirmed banner dates update"
+                );
+            }
         }
         anyhow::Ok(())
     }
@@ -670,6 +732,15 @@ async fn serve(args: ServeArgs) -> Result<()> {
     }
 
     spawnRefreshLoop(args.clone(), store_bucket.clone());
+    match (confirmed_banner_dates_url, confirmed_banner_dates_path) {
+        (Some(url), Some(path)) => {
+            spawnConfirmedBannerDatesUrlRefreshLoop(args.clone(), path, url);
+        }
+        (None, Some(path)) => {
+            spawnConfirmedBannerDatesFileRefreshLoop(args.clone(), path);
+        }
+        _ => {}
+    }
     if args.publish_game_art {
         store::spawnSyncLoop(
             store_dir,
@@ -681,6 +752,26 @@ async fn serve(args: ServeArgs) -> Result<()> {
     }
 
     static_api::serve(args.data_dir, args.master, args.bind).await
+}
+
+#[allow(non_snake_case)]
+fn confirmedBannerDatesUrl(args: &ServeArgs) -> Option<&str> {
+    args.confirmed_banner_dates_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+}
+
+#[allow(non_snake_case)]
+fn confirmedBannerDatesPath(args: &ServeArgs) -> Option<PathBuf> {
+    args.confirmed_banner_dates_path
+        .as_ref()
+        .filter(|path| !path.as_os_str().is_empty())
+        .cloned()
+        .or_else(|| {
+            confirmedBannerDatesUrl(args)
+                .map(|_| args.data_dir.join("confirmed_global_banner_dates.csv"))
+        })
 }
 
 #[allow(non_snake_case)]
@@ -833,6 +924,262 @@ fn spawnRefreshLoop(args: ServeArgs, store_bucket: Option<assets::Bucket>) {
             }
         }
     });
+}
+
+#[allow(non_snake_case)]
+fn spawnConfirmedBannerDatesUrlRefreshLoop(args: ServeArgs, path: PathBuf, url: String) {
+    let interval_seconds = args.confirmed_banner_dates_refresh_interval_seconds;
+    let master = args.master;
+    let data_dir = args.data_dir;
+    let write_json = args.write_json;
+
+    info!(
+        interval_seconds,
+        url,
+        path = %path.display(),
+        "automatic confirmed banner dates refresh enabled"
+    );
+
+    tokio::spawn(async move {
+        let mut generation_pending = false;
+        let mut purge_pending = false;
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_seconds));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+
+        loop {
+            interval.tick().await;
+
+            match refreshConfirmedBannerDatesFromUrl(&url, &path).await {
+                Ok(true) => generation_pending = true,
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(
+                        error = format!("{error:#}"),
+                        "confirmed banner dates refresh failed"
+                    );
+                }
+            }
+
+            if generation_pending {
+                match regenerateAfterConfirmedBannerDatesChange(&master, &data_dir, write_json)
+                    .await
+                {
+                    Ok(purged) => {
+                        generation_pending = false;
+                        purge_pending = !purged;
+                    }
+                    Err(error) => {
+                        warn!(
+                            error = format!("{error:#}"),
+                            "failed to regenerate after confirmed banner dates URL changed"
+                        );
+                    }
+                }
+            } else if purge_pending {
+                purge_pending = !retryConfirmedDatesPurge(&data_dir).await;
+            }
+        }
+    });
+}
+
+#[allow(non_snake_case)]
+fn spawnConfirmedBannerDatesFileRefreshLoop(args: ServeArgs, path: PathBuf) {
+    let interval_seconds = args.confirmed_banner_dates_refresh_interval_seconds;
+    let master = args.master;
+    let data_dir = args.data_dir;
+    let write_json = args.write_json;
+
+    info!(
+        interval_seconds,
+        path = %path.display(),
+        "automatic mounted confirmed banner dates refresh enabled"
+    );
+
+    tokio::spawn(async move {
+        let mut last_hash = match confirmedBannerDatesFileHash(&path).await {
+            Ok(hash) => hash,
+            Err(error) => {
+                warn!(
+                    error = format!("{error:#}"),
+                    "failed to read mounted confirmed banner dates before polling"
+                );
+                None
+            }
+        };
+        let mut purge_pending = false;
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_seconds));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+
+        loop {
+            interval.tick().await;
+
+            match confirmedBannerDatesFileHash(&path).await {
+                Ok(current_hash) if current_hash != last_hash => {
+                    if current_hash.is_none() {
+                        last_hash = None;
+                        warn!(
+                            path = %path.display(),
+                            "mounted confirmed banner dates file disappeared; keeping current generated resources"
+                        );
+                        continue;
+                    }
+
+                    match regenerateAfterConfirmedBannerDatesChange(&master, &data_dir, write_json)
+                        .await
+                    {
+                        Ok(purged) => {
+                            last_hash = current_hash;
+                            purge_pending = !purged;
+                        }
+                        Err(error) => {
+                            warn!(
+                                error = format!("{error:#}"),
+                                "failed to regenerate after mounted confirmed banner dates changed"
+                            );
+                        }
+                    }
+                }
+                Ok(_) => {
+                    if purge_pending {
+                        purge_pending = !retryConfirmedDatesPurge(&data_dir).await;
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        error = format!("{error:#}"),
+                        "mounted confirmed banner dates refresh failed"
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[allow(non_snake_case)]
+/// Regenerates resources from the local master after a confirmed dates CSV edit and purges
+/// mutable CDN URLs. Returns `Ok(true)` if the CDN purge also succeeded.
+async fn regenerateAfterConfirmedBannerDatesChange(
+    master: &Path,
+    out: &Path,
+    write_json: bool,
+) -> Result<bool> {
+    let master_path = master.to_path_buf();
+    let out_dir = out.to_path_buf();
+    let manifest = tokio::task::spawn_blocking(move || -> Result<pipeline::ResourceManifest> {
+        let expected_version = pipeline::resources_version(&master_path)?;
+        if let Ok(existing) = pipeline::read_manifest(&out_dir) {
+            let served_from_global_path = existing
+                .base_path
+                .starts_with(&format!("{}/", pipeline::GLOBAL_RESOURCE_PATH));
+            if existing.version == expected_version && served_from_global_path {
+                return Ok(existing);
+            }
+        }
+        pipeline::generate_resources(&master_path, &out_dir, write_json)
+    })
+    .await
+    .context("confirmed banner dates regeneration task failed")??;
+
+    info!(
+        version = manifest.version,
+        artifacts = manifest.artifacts.len(),
+        "regenerated resources after confirmed banner date update"
+    );
+
+    if let Err(error) = cache::purge_manifest_current_urls(&manifest).await {
+        warn!(
+            error = format!("{error:#}"),
+            "failed to purge CDN after confirmed banner date update"
+        );
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+#[allow(non_snake_case)]
+async fn retryConfirmedDatesPurge(data_dir: &Path) -> bool {
+    let manifest = match pipeline::read_manifest(data_dir) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            warn!(
+                error = format!("{error:#}"),
+                "failed to read manifest for pending confirmed banner dates CDN purge"
+            );
+            return false;
+        }
+    };
+    if let Err(error) = cache::purge_manifest_current_urls(&manifest).await {
+        warn!(
+            error = format!("{error:#}"),
+            "pending CDN purge after confirmed banner date update failed"
+        );
+        return false;
+    }
+    true
+}
+
+#[allow(non_snake_case)]
+async fn refreshConfirmedBannerDatesFromUrl(url: &str, path: &Path) -> Result<bool> {
+    let response = reqwest::Client::new()
+        .get(url)
+        .header("Cache-Control", "no-cache")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch confirmed banner dates from {url}"))?
+        .error_for_status()
+        .with_context(|| format!("confirmed banner dates URL returned an error: {url}"))?;
+    let body = response
+        .text()
+        .await
+        .with_context(|| format!("failed to read confirmed banner dates response from {url}"))?;
+    let body = generators::timeline::normalizeConfirmedDatesCsv(&body);
+
+    generators::timeline::validateConfirmedDatesCsv(&body)
+        .context("remote confirmed banner dates CSV is invalid")?;
+
+    let existing = tokio::fs::read_to_string(path)
+        .await
+        .ok()
+        .map(|text| generators::timeline::normalizeConfirmedDatesCsv(&text));
+    if existing.as_deref() == Some(body.as_str()) {
+        return Ok(false);
+    }
+
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+
+    tokio::fs::write(path, body)
+        .await
+        .with_context(|| format!("failed to write {}", path.display()))?;
+
+    Ok(true)
+}
+
+#[allow(non_snake_case)]
+async fn confirmedBannerDatesFileHash(path: &Path) -> Result<Option<String>> {
+    let body = match tokio::fs::read_to_string(path).await {
+        Ok(body) => generators::timeline::normalizeConfirmedDatesCsv(&body),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+
+    generators::timeline::validateConfirmedDatesCsv(&body).with_context(|| {
+        format!(
+            "mounted confirmed banner dates CSV is invalid: {}",
+            path.display()
+        )
+    })?;
+
+    Ok(Some(hex::encode(Sha256::digest(body.as_bytes()))))
 }
 
 #[allow(non_snake_case)]
@@ -1009,8 +1356,12 @@ fn printParity(locale: &str, parity: &generators::timeline_images::LocaleParity)
 
 #[cfg(test)]
 mod tests {
-    use super::Cli;
+    use super::{
+        confirmedBannerDatesFileHash, confirmedBannerDatesPath, refreshConfirmedBannerDatesFromUrl,
+        Cli,
+    };
     use clap::Parser;
+    use std::path::PathBuf;
 
     #[test]
     fn jp_is_on_unless_switched_off() {
@@ -1027,5 +1378,109 @@ mod tests {
 
         assert!(by_default.jp_resources && by_default.publish_jp_game_art);
         assert!(!switched_off.jp_resources && !switched_off.publish_jp_game_art);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn confirmedBannerDatesUrlDerivesCachePath() {
+        let args = Cli::try_parse_from([
+            "umamoe-resources",
+            "--data-dir",
+            "custom-data",
+            "--confirmed-banner-dates-url",
+            "https://example.invalid/confirmed.csv",
+            "--confirmed-banner-dates-refresh-interval-seconds",
+            "30",
+        ])
+        .unwrap()
+        .server;
+
+        assert_eq!(args.confirmed_banner_dates_refresh_interval_seconds, 30);
+        assert_eq!(
+            confirmedBannerDatesPath(&args),
+            Some(PathBuf::from(
+                "custom-data/confirmed_global_banner_dates.csv"
+            ))
+        );
+    }
+
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn confirmedBannerDatesFileHashNormalizesAndValidates() {
+        let dir = std::env::temp_dir().join(format!(
+            "confirmed-dates-hash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("confirmed_global_banner_dates.csv");
+
+        assert_eq!(confirmedBannerDatesFileHash(&path).await.unwrap(), None);
+
+        std::fs::write(&path, "character,30104,2026-07-02\r\n").unwrap();
+        let crlf_hash = confirmedBannerDatesFileHash(&path).await.unwrap().unwrap();
+        std::fs::write(&path, "character,30104,2026-07-02").unwrap();
+        let lf_hash = confirmedBannerDatesFileHash(&path).await.unwrap().unwrap();
+        assert_eq!(crlf_hash, lf_hash);
+
+        std::fs::write(&path, "character,30104,2026-07-03\n").unwrap();
+        let edited_hash = confirmedBannerDatesFileHash(&path).await.unwrap().unwrap();
+        assert_ne!(lf_hash, edited_hash);
+
+        std::fs::write(&path, "character,30104,not-a-date\n").unwrap();
+        assert!(confirmedBannerDatesFileHash(&path).await.is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn refreshConfirmedBannerDatesFromUrlValidatesBeforeWriting() {
+        use axum::{routing::get, Router};
+
+        let app = Router::new()
+            .route(
+                "/valid.csv",
+                get(|| async { "character,30104,2026-07-02\r\n" }),
+            )
+            .route(
+                "/invalid.csv",
+                get(|| async { "character,30104,bad-date\n" }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = std::env::temp_dir().join(format!(
+            "confirmed-dates-url-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("confirmed_global_banner_dates.csv");
+        let valid_url = format!("http://{address}/valid.csv");
+        let invalid_url = format!("http://{address}/invalid.csv");
+
+        assert!(refreshConfirmedBannerDatesFromUrl(&valid_url, &path)
+            .await
+            .unwrap());
+        assert!(!refreshConfirmedBannerDatesFromUrl(&valid_url, &path)
+            .await
+            .unwrap());
+        assert!(refreshConfirmedBannerDatesFromUrl(&invalid_url, &path)
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "character,30104,2026-07-02\n"
+        );
+
+        server.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

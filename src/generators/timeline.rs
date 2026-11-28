@@ -15,6 +15,8 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::{env, fs};
 
 /// Support card titles in brackets; 77 holds the card's character or group name.
 const SUPPORT_CARD_NAME_CATEGORY: i64 = 76;
@@ -324,6 +326,10 @@ struct ConfirmedDateLookup {
     legend: BTreeMap<String, DateTime<Utc>>,
     /// Uma Sanpo campaigns by their news event key.
     campaign: BTreeMap<String, DateTime<Utc>>,
+    /// Campaign confirmations supplied by confirmed_global_banner_dates.csv.
+    csv_campaigns: BTreeMap<String, DateTime<Utc>>,
+    /// News-derived event confirmations supplied by confirmed_global_banner_dates.csv.
+    news_events: BTreeMap<String, DateTime<Utc>>,
     global_news: BTreeMap<i64, GlobalNewsTimelineMetadata>,
     anniversary: BTreeMap<u32, DateTime<Utc>>,
     /// Character and support banners Global skipped, by gacha id.
@@ -349,6 +355,10 @@ struct ConfirmedDateLookup {
     preliminary_campaign: BTreeSet<String>,
     preliminary_anniversary: BTreeSet<u32>,
     end_dates: BTreeMap<(ConfirmedTimelineKind, String), DateTime<Utc>>,
+    /// Custom end dates supplied by confirmed_global_banner_dates.csv for non-banner rows.
+    csv_end_dates: BTreeMap<(ConfirmedCsvKind, String), DateTime<Utc>>,
+    /// Rows explicitly hidden by confirmed_global_banner_dates.csv.
+    hidden: BTreeSet<(ConfirmedCsvKind, String)>,
 }
 
 /// The events the Global master's schedules confirm.
@@ -358,6 +368,35 @@ enum ConfirmedTimelineKind {
     Champions,
     Legend,
     Campaign,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ConfirmedCsvKind {
+    Character,
+    Support,
+    Paid,
+    Story,
+    Champions,
+    Legend,
+    Campaign,
+    UmaSanpo,
+    HolidayCelebration,
+    LeagueOfHeroes,
+    MastersChallenge,
+    TrainerSkillsTest,
+    FactorResearch,
+    StrongestTeam,
+    RacingCarnival,
+    TrainingScenario,
+    Anniversary,
+}
+
+#[derive(Debug, Clone)]
+struct ConfirmedCsvRow {
+    kind: ConfirmedCsvKind,
+    key: String,
+    global_date: Option<DateTime<Utc>>,
+    global_end_date: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
@@ -801,6 +840,9 @@ fn generateTimelinePass(
             }
         }
     }
+    if let Some(csv) = confirmedBannerDatesCsvSource()? {
+        applyConfirmedDatesCsv(&mut confirmed_dates, &csv)?;
+    }
     merge_legend_race_news(
         &mut timeline_legend_races,
         &crate::generators::jp_events::legend_race_timeline_metadata()?,
@@ -849,9 +891,10 @@ fn generateTimelinePass(
         timeline_character_banners
             .iter()
             .filter(|banner| {
-                !confirmed_dates
-                    .skipped_characters
-                    .contains(&banner.gacha_id)
+                !confirmed_dates.isHiddenBanner(ConfirmedCsvKind::Character, banner.gacha_id)
+                    && !confirmed_dates
+                        .skipped_characters
+                        .contains(&banner.gacha_id)
                     && !confirmed_dates
                         .absorbed_characters
                         .contains(&banner.gacha_id)
@@ -870,7 +913,8 @@ fn generateTimelinePass(
         timeline_support_banners
             .iter()
             .filter(|banner| {
-                !confirmed_dates.skipped_supports.contains(&banner.gacha_id)
+                !confirmed_dates.isHiddenBanner(ConfirmedCsvKind::Support, banner.gacha_id)
+                    && !confirmed_dates.skipped_supports.contains(&banner.gacha_id)
                     && !confirmed_dates.absorbed_supports.contains(&banner.gacha_id)
             })
             .map(|banner| {
@@ -889,18 +933,23 @@ fn generateTimelinePass(
             .iter()
             .filter(|banner| match banner.kind {
                 AdditionalGachaKind::Character => {
-                    !confirmed_dates
-                        .skipped_characters
-                        .contains(&banner.gacha_id)
+                    !confirmed_dates.isHiddenBanner(ConfirmedCsvKind::Character, banner.gacha_id)
+                        && !confirmed_dates
+                            .skipped_characters
+                            .contains(&banner.gacha_id)
                         && !confirmed_dates
                             .absorbed_characters
                             .contains(&banner.gacha_id)
                 }
                 AdditionalGachaKind::Support => {
-                    !confirmed_dates.skipped_supports.contains(&banner.gacha_id)
+                    !confirmed_dates.isHiddenBanner(ConfirmedCsvKind::Support, banner.gacha_id)
+                        && !confirmed_dates.skipped_supports.contains(&banner.gacha_id)
                         && !confirmed_dates.absorbed_supports.contains(&banner.gacha_id)
                 }
-                AdditionalGachaKind::Paid | AdditionalGachaKind::Unknown => true,
+                AdditionalGachaKind::Paid => {
+                    !confirmed_dates.isHiddenBanner(ConfirmedCsvKind::Paid, banner.gacha_id)
+                }
+                AdditionalGachaKind::Unknown => true,
             })
             .filter_map(|banner| {
                 additional_gacha_event(
@@ -923,51 +972,82 @@ fn generateTimelinePass(
         &unique_anchors,
         observed_rate,
     )?);
-    events.extend(timeline_story_events.iter().map(|event| {
-        story_event(
-            event,
-            &confirmed_dates,
-            &unique_anchors,
-            &family_adjustments,
-            observed_rate,
-        )
-    }));
-    events.extend(timeline_champions_meetings.iter().map(|event| {
-        champions_meeting_event(
-            event,
-            &confirmed_dates,
-            &unique_anchors,
-            &family_adjustments,
-            observed_rate,
-        )
-    }));
-    events.extend(timeline_legend_races.iter().map(|event| {
-        legend_race_event(
-            event,
-            &confirmed_dates,
-            &unique_anchors,
-            &family_adjustments,
-            observed_rate,
-        )
-    }));
-    events.extend(timeline_campaigns.iter().map(|event| {
-        campaign_event(
-            event,
-            &confirmed_dates,
-            &unique_anchors,
-            &family_adjustments,
-            observed_rate,
-        )
-    }));
-    events.extend(news_timeline_events.iter().map(|event| {
-        news_timeline_event(
-            event,
-            &confirmed_dates,
-            &unique_anchors,
-            &family_adjustments,
-            observed_rate,
-        )
-    }));
+    events.extend(
+        timeline_story_events
+            .iter()
+            .filter(|event| {
+                !confirmed_dates.isHidden(ConfirmedCsvKind::Story, &image_key(&event.image))
+            })
+            .map(|event| {
+                story_event(
+                    event,
+                    &confirmed_dates,
+                    &unique_anchors,
+                    &family_adjustments,
+                    observed_rate,
+                )
+            }),
+    );
+    events.extend(
+        timeline_champions_meetings
+            .iter()
+            .filter(|event| {
+                !confirmed_dates.isHidden(ConfirmedCsvKind::Champions, &champions_key(event.index))
+            })
+            .map(|event| {
+                champions_meeting_event(
+                    event,
+                    &confirmed_dates,
+                    &unique_anchors,
+                    &family_adjustments,
+                    observed_rate,
+                )
+            }),
+    );
+    events.extend(
+        timeline_legend_races
+            .iter()
+            .filter(|event| {
+                !confirmed_dates.isHidden(ConfirmedCsvKind::Legend, &legend_key(event.index))
+            })
+            .map(|event| {
+                legend_race_event(
+                    event,
+                    &confirmed_dates,
+                    &unique_anchors,
+                    &family_adjustments,
+                    observed_rate,
+                )
+            }),
+    );
+    events.extend(
+        timeline_campaigns
+            .iter()
+            .filter(|event| !confirmed_dates.isHiddenCampaign(event))
+            .map(|event| {
+                campaign_event(
+                    event,
+                    &confirmed_dates,
+                    &unique_anchors,
+                    &family_adjustments,
+                    observed_rate,
+                )
+            }),
+    );
+    events.extend(
+        news_timeline_events
+            .iter()
+            .filter(|event| !confirmed_dates.isHiddenNewsEvent(event))
+            .map(|event| {
+                news_timeline_event(
+                    event,
+                    &confirmed_dates,
+                    &unique_anchors,
+                    &family_adjustments,
+                    observed_rate,
+                )
+            }),
+    );
 
     attach_umapyoi_urls(&mut events, &confirmed_dates)?;
     annotate_rerun_banners(&mut events);
@@ -1964,6 +2044,7 @@ fn news_timeline_event(
             "campaign",
         ),
     };
+    let csv_override = csvNewsEventDates(event, confirmed_dates);
     let confirmed_global_date = confirmed_news_event_date(event, confirmed_dates);
     let is_preliminary =
         confirmed_global_date.is_some() && isPreliminaryNewsEvent(event, confirmed_dates);
@@ -1980,9 +2061,12 @@ fn news_timeline_event(
         family_adjustments,
     );
     let official_global = confirmed_dates.global_news.get(&event.source_post_id);
-    let confirmed_global_end = official_global
-        .and_then(|metadata| metadata.end_at)
-        .or_else(|| confirmed_news_event_end_date(event, confirmed_dates));
+    let confirmed_global_end = match csv_override {
+        Some((_, csv_end)) => csv_end,
+        None => official_global
+            .and_then(|metadata| metadata.end_at)
+            .or_else(|| confirmed_news_event_end_date(event, confirmed_dates)),
+    };
     let duration = confirmed_global_end
         .map(|end| banner_duration_days(prediction.global_date, end).max(1))
         .unwrap_or_else(|| banner_duration_days(event.start_at, event.end_at).max(1));
@@ -2026,13 +2110,56 @@ fn news_timeline_event(
 }
 
 #[allow(non_snake_case)]
+fn newsEventCsvKind(kind: NewsTimelineKind) -> Option<ConfirmedCsvKind> {
+    match kind {
+        NewsTimelineKind::ChampionsMeeting => None,
+        NewsTimelineKind::TrainingScenario => Some(ConfirmedCsvKind::TrainingScenario),
+        NewsTimelineKind::LeagueOfHeroes => Some(ConfirmedCsvKind::LeagueOfHeroes),
+        NewsTimelineKind::MastersChallenge => Some(ConfirmedCsvKind::MastersChallenge),
+        NewsTimelineKind::TrainerSkillsTest => Some(ConfirmedCsvKind::TrainerSkillsTest),
+        NewsTimelineKind::FactorResearch => Some(ConfirmedCsvKind::FactorResearch),
+        NewsTimelineKind::StrongestTeam => Some(ConfirmedCsvKind::StrongestTeam),
+        NewsTimelineKind::RacingCarnival => Some(ConfirmedCsvKind::RacingCarnival),
+        NewsTimelineKind::UmaSanpo => Some(ConfirmedCsvKind::UmaSanpo),
+        NewsTimelineKind::HolidayCelebration => Some(ConfirmedCsvKind::HolidayCelebration),
+        NewsTimelineKind::Campaign => Some(ConfirmedCsvKind::Campaign),
+    }
+}
+
+#[allow(non_snake_case)]
+fn csvNewsEventDates(
+    event: &NewsTimelineEvent,
+    confirmed_dates: &ConfirmedDateLookup,
+) -> Option<(DateTime<Utc>, Option<DateTime<Utc>>)> {
+    if let Some(date) = confirmed_dates.news_events.get(&event.key).copied() {
+        let end = newsEventCsvKind(event.kind)
+            .and_then(|kind| confirmed_dates.csvEndDate(kind, &event.key));
+        return Some((date, end));
+    }
+    if matches!(
+        event.kind,
+        NewsTimelineKind::UmaSanpo
+            | NewsTimelineKind::HolidayCelebration
+            | NewsTimelineKind::Campaign
+    ) {
+        let key = image_key(&event.key);
+        if let Some(date) = confirmed_dates.csv_campaigns.get(&key).copied() {
+            let end = confirmed_dates.csvEndDate(ConfirmedCsvKind::Campaign, &key);
+            return Some((date, end));
+        }
+    }
+    None
+}
+
+#[allow(non_snake_case)]
 fn isPreliminaryNewsEvent(
     event: &NewsTimelineEvent,
     confirmed_dates: &ConfirmedDateLookup,
 ) -> bool {
-    if confirmed_dates
-        .global_news
-        .contains_key(&event.source_post_id)
+    if csvNewsEventDates(event, confirmed_dates).is_some()
+        || confirmed_dates
+            .global_news
+            .contains_key(&event.source_post_id)
     {
         return false;
     }
@@ -2050,10 +2177,14 @@ fn confirmed_news_event_date(
     event: &NewsTimelineEvent,
     confirmed_dates: &ConfirmedDateLookup,
 ) -> Option<DateTime<Utc>> {
-    confirmed_dates
-        .global_news
-        .get(&event.source_post_id)
-        .map(|dates| dates.start_at)
+    csvNewsEventDates(event, confirmed_dates)
+        .map(|(date, _)| date)
+        .or_else(|| {
+            confirmed_dates
+                .global_news
+                .get(&event.source_post_id)
+                .map(|dates| dates.start_at)
+        })
         .or_else(|| match event.kind {
             NewsTimelineKind::UmaSanpo
             | NewsTimelineKind::HolidayCelebration
@@ -2095,7 +2226,10 @@ fn paid_events(
         .collect();
     Ok(banners
         .iter()
-        .filter(|banner| !later_steps.contains(&banner.gacha_id))
+        .filter(|banner| {
+            !later_steps.contains(&banner.gacha_id)
+                && !confirmed_dates.isHiddenBanner(ConfirmedCsvKind::Paid, banner.gacha_id)
+        })
         .map(|banner| {
             let mut event = paid_event(
                 banner,
@@ -2116,9 +2250,15 @@ fn paid_events(
                     }
                 );
                 event.gacha_ids = schedule.steps.iter().map(|step| step.gacha_id).collect();
-                let duration = banner_duration_days(banner.start_at, banner.end_at);
-                event.banner_duration_days = duration;
-                event.estimated_end_date = calculate_end_date(event.global_release_date, duration);
+                if !confirmed_dates
+                    .paid_end_dates
+                    .contains_key(&banner.gacha_id)
+                {
+                    let duration = banner_duration_days(banner.start_at, banner.end_at);
+                    event.banner_duration_days = duration;
+                    event.estimated_end_date =
+                        calculate_end_date(event.global_release_date, duration);
+                }
             }
             event
         })
@@ -2465,6 +2605,33 @@ fn legend_boss_card_id(image: &str) -> Option<i64> {
         .ok()
 }
 
+#[allow(non_snake_case)]
+fn csvCampaignDates(
+    event: &TimelineCampaign,
+    confirmed_dates: &ConfirmedDateLookup,
+) -> Option<(DateTime<Utc>, Option<DateTime<Utc>>)> {
+    let image_lookup = image_key(&event.image);
+    if !image_lookup.is_empty() {
+        if let Some(date) = confirmed_dates.csv_campaigns.get(&image_lookup).copied() {
+            return Some((
+                date,
+                confirmed_dates.csvEndDate(ConfirmedCsvKind::Campaign, &image_lookup),
+            ));
+        }
+    }
+    let id_key = event.campaign_id.to_string();
+    confirmed_dates
+        .csv_campaigns
+        .get(&id_key)
+        .copied()
+        .map(|date| {
+            (
+                date,
+                confirmed_dates.csvEndDate(ConfirmedCsvKind::Campaign, &id_key),
+            )
+        })
+}
+
 fn campaign_event(
     event: &TimelineCampaign,
     confirmed_dates: &ConfirmedDateLookup,
@@ -2472,15 +2639,21 @@ fn campaign_event(
     family_adjustments: &FamilyAdjustmentModels,
     observed_rate: f64,
 ) -> BannerTimelineEvent {
+    let csv_override = csvCampaignDates(event, confirmed_dates);
     let official_global_dates = event
         .source_post_id
         .and_then(|post_id| confirmed_dates.global_news.get(&post_id));
-    let confirmed_global_date = official_global_dates
-        .map(|dates| dates.start_at)
-        .or(event.confirmed_global_start);
-    let confirmed_global_end = official_global_dates
-        .and_then(|dates| dates.end_at)
-        .or(event.confirmed_global_end);
+    let (confirmed_global_date, confirmed_global_end) = match csv_override {
+        Some((start, end)) => (Some(start), end),
+        None => (
+            official_global_dates
+                .map(|dates| dates.start_at)
+                .or(event.confirmed_global_start),
+            official_global_dates
+                .and_then(|dates| dates.end_at)
+                .or(event.confirmed_global_end),
+        ),
+    };
     let prediction = apply_family_adjustment(
         calculate_global_date(
             event.start_at,
@@ -2629,7 +2802,16 @@ fn build_family_adjustment_models(
     }
 
     for event in campaigns {
-        if let Some(global) = event.confirmed_global_start {
+        if let Some(global) = csvCampaignDates(event, confirmed_dates)
+            .map(|(date, _)| date)
+            .or_else(|| {
+                event
+                    .source_post_id
+                    .and_then(|post_id| confirmed_dates.global_news.get(&post_id))
+                    .map(|dates| dates.start_at)
+            })
+            .or(event.confirmed_global_start)
+        {
             push_family_adjustment_sample(
                 &mut samples,
                 BannerTimelineEventType::Campaign,
@@ -3792,6 +3974,8 @@ fn build_confirmed_date_lookup(
         champions: BTreeMap::new(),
         legend: BTreeMap::new(),
         campaign: BTreeMap::new(),
+        csv_campaigns: BTreeMap::new(),
+        news_events: BTreeMap::new(),
         global_news: crate::generators::planner::load_global_news_timeline_metadata()?,
         anniversary: BTreeMap::new(),
         skipped_characters: BTreeSet::new(),
@@ -3812,6 +3996,8 @@ fn build_confirmed_date_lookup(
         preliminary_campaign: BTreeSet::new(),
         preliminary_anniversary: BTreeSet::new(),
         end_dates: BTreeMap::new(),
+        csv_end_dates: BTreeMap::new(),
+        hidden: BTreeSet::new(),
     };
 
     for banner in character_banners {
@@ -3923,6 +4109,297 @@ impl ConfirmedDateLookup {
     fn confirmed_end_date(&self, kind: ConfirmedTimelineKind, key: &str) -> Option<DateTime<Utc>> {
         self.end_dates.get(&(kind, key.to_string())).copied()
     }
+
+    #[allow(non_snake_case)]
+    fn csvEndDate(&self, kind: ConfirmedCsvKind, key: &str) -> Option<DateTime<Utc>> {
+        self.csv_end_dates.get(&(kind, key.to_string())).copied()
+    }
+
+    #[allow(non_snake_case)]
+    fn isHidden(&self, kind: ConfirmedCsvKind, key: &str) -> bool {
+        !key.is_empty() && self.hidden.contains(&(kind, key.to_string()))
+    }
+
+    #[allow(non_snake_case)]
+    fn isHiddenBanner(&self, kind: ConfirmedCsvKind, gacha_id: i64) -> bool {
+        self.hidden.contains(&(kind, gacha_id.to_string()))
+    }
+
+    #[allow(non_snake_case)]
+    fn isHiddenCampaign(&self, event: &TimelineCampaign) -> bool {
+        self.isHidden(ConfirmedCsvKind::Campaign, &image_key(&event.image))
+            || self.isHidden(ConfirmedCsvKind::Campaign, &event.campaign_id.to_string())
+    }
+
+    #[allow(non_snake_case)]
+    fn isHiddenNewsEvent(&self, event: &NewsTimelineEvent) -> bool {
+        if let Some(kind) = newsEventCsvKind(event.kind) {
+            if self.isHidden(kind, &event.key) {
+                return true;
+            }
+        }
+        matches!(
+            event.kind,
+            NewsTimelineKind::UmaSanpo
+                | NewsTimelineKind::HolidayCelebration
+                | NewsTimelineKind::Campaign
+        ) && self.isHidden(ConfirmedCsvKind::Campaign, &image_key(&event.key))
+    }
+
+    #[allow(non_snake_case)]
+    fn removeCsvConfirmation(&mut self, kind: ConfirmedCsvKind, key: &str) {
+        self.csv_end_dates.remove(&(kind, key.to_string()));
+        match kind {
+            ConfirmedCsvKind::Character => {
+                if let Some(gacha_id) = parseConfirmedBannerId(key) {
+                    self.character.remove(&gacha_id);
+                    self.preliminary_characters.remove(&gacha_id);
+                    self.character_end_dates.remove(&gacha_id);
+                }
+            }
+            ConfirmedCsvKind::Support => {
+                if let Some(gacha_id) = parseConfirmedBannerId(key) {
+                    self.support.remove(&gacha_id);
+                    self.preliminary_supports.remove(&gacha_id);
+                    self.support_end_dates.remove(&gacha_id);
+                }
+            }
+            ConfirmedCsvKind::Paid => {
+                if let Some(gacha_id) = parseConfirmedBannerId(key) {
+                    self.paid.remove(&gacha_id);
+                    self.preliminary_paid.remove(&gacha_id);
+                    self.paid_end_dates.remove(&gacha_id);
+                }
+            }
+            ConfirmedCsvKind::Story => {
+                let story_key = image_key(key);
+                self.story.remove(&story_key);
+                self.preliminary_story.remove(&story_key);
+                self.end_dates
+                    .remove(&(ConfirmedTimelineKind::Story, story_key));
+            }
+            ConfirmedCsvKind::Champions => {
+                let champions_key = indexedEventKey("champions_meeting", key);
+                self.champions.remove(&champions_key);
+                self.preliminary_champions.remove(&champions_key);
+                self.end_dates
+                    .remove(&(ConfirmedTimelineKind::Champions, champions_key));
+            }
+            ConfirmedCsvKind::Legend => {
+                let legend_key = indexedEventKey("legend_race", key);
+                self.legend.remove(&legend_key);
+                self.preliminary_legend.remove(&legend_key);
+                self.end_dates
+                    .remove(&(ConfirmedTimelineKind::Legend, legend_key));
+            }
+            ConfirmedCsvKind::Campaign => {
+                let campaign_key = image_key(key);
+                self.csv_campaigns.remove(&campaign_key);
+                self.campaign.remove(&campaign_key);
+                self.preliminary_campaign.remove(&campaign_key);
+                self.end_dates
+                    .remove(&(ConfirmedTimelineKind::Campaign, campaign_key));
+            }
+            ConfirmedCsvKind::UmaSanpo
+            | ConfirmedCsvKind::HolidayCelebration
+            | ConfirmedCsvKind::LeagueOfHeroes
+            | ConfirmedCsvKind::MastersChallenge
+            | ConfirmedCsvKind::TrainerSkillsTest
+            | ConfirmedCsvKind::FactorResearch
+            | ConfirmedCsvKind::StrongestTeam
+            | ConfirmedCsvKind::RacingCarnival
+            | ConfirmedCsvKind::TrainingScenario => {
+                self.news_events.remove(key);
+                let campaign_key = image_key(key);
+                self.campaign.remove(&campaign_key);
+                self.preliminary_campaign.remove(&campaign_key);
+                self.end_dates
+                    .remove(&(ConfirmedTimelineKind::Campaign, campaign_key));
+            }
+            ConfirmedCsvKind::Anniversary => {
+                if let Some(index) = parseConfirmedAnniversaryIndex(key) {
+                    self.anniversary.remove(&index);
+                    self.preliminary_anniversary.remove(&index);
+                }
+            }
+        }
+    }
+}
+
+#[allow(non_snake_case)]
+fn applyConfirmedDatesCsv(lookup: &mut ConfirmedDateLookup, input: &str) -> Result<()> {
+    for row in parseConfirmedBannerDates(input)? {
+        let entry_key = (row.kind, row.key.clone());
+        let Some(global_date) = row.global_date else {
+            lookup.hidden.insert(entry_key);
+            lookup.removeCsvConfirmation(row.kind, &row.key);
+            continue;
+        };
+        lookup.hidden.remove(&entry_key);
+
+        // A later row without an end date falls back to the projected end.
+        match row.kind {
+            ConfirmedCsvKind::Character => {
+                if let Some(gacha_id) = parseConfirmedBannerId(&row.key) {
+                    lookup.character.insert(gacha_id, global_date);
+                    lookup.preliminary_characters.remove(&gacha_id);
+                    lookup.skipped_characters.remove(&gacha_id);
+                    lookup.absorbed_characters.remove(&gacha_id);
+                    for merged in lookup.merged_character_gachas.values_mut() {
+                        merged.retain(|&id| id != gacha_id);
+                    }
+                    lookup
+                        .merged_character_gachas
+                        .retain(|_, merged| !merged.is_empty());
+                    match row.global_end_date {
+                        Some(end_date) => {
+                            lookup.character_end_dates.insert(gacha_id, end_date);
+                        }
+                        None => {
+                            lookup.character_end_dates.remove(&gacha_id);
+                        }
+                    }
+                }
+            }
+            ConfirmedCsvKind::Support => {
+                if let Some(gacha_id) = parseConfirmedBannerId(&row.key) {
+                    lookup.support.insert(gacha_id, global_date);
+                    lookup.preliminary_supports.remove(&gacha_id);
+                    lookup.skipped_supports.remove(&gacha_id);
+                    lookup.absorbed_supports.remove(&gacha_id);
+                    for merged in lookup.merged_support_gachas.values_mut() {
+                        merged.retain(|&id| id != gacha_id);
+                    }
+                    lookup
+                        .merged_support_gachas
+                        .retain(|_, merged| !merged.is_empty());
+                    match row.global_end_date {
+                        Some(end_date) => {
+                            lookup.support_end_dates.insert(gacha_id, end_date);
+                        }
+                        None => {
+                            lookup.support_end_dates.remove(&gacha_id);
+                        }
+                    }
+                }
+            }
+            ConfirmedCsvKind::Paid => {
+                if let Some(gacha_id) = parseConfirmedBannerId(&row.key) {
+                    lookup.paid.insert(gacha_id, global_date);
+                    lookup.preliminary_paid.remove(&gacha_id);
+                    match row.global_end_date {
+                        Some(end_date) => {
+                            lookup.paid_end_dates.insert(gacha_id, end_date);
+                        }
+                        None => {
+                            lookup.paid_end_dates.remove(&gacha_id);
+                        }
+                    }
+                }
+            }
+            ConfirmedCsvKind::Story => {
+                let story_key = image_key(&row.key);
+                lookup.story.insert(story_key.clone(), global_date);
+                lookup.preliminary_story.remove(&story_key);
+                match row.global_end_date {
+                    Some(end_date) => {
+                        lookup
+                            .end_dates
+                            .insert((ConfirmedTimelineKind::Story, story_key), end_date);
+                    }
+                    None => {
+                        lookup
+                            .end_dates
+                            .remove(&(ConfirmedTimelineKind::Story, story_key));
+                    }
+                }
+            }
+            ConfirmedCsvKind::Champions => {
+                let champions_key = indexedEventKey("champions_meeting", &row.key);
+                lookup.champions.insert(champions_key.clone(), global_date);
+                lookup.preliminary_champions.remove(&champions_key);
+                match row.global_end_date {
+                    Some(end_date) => {
+                        lookup
+                            .end_dates
+                            .insert((ConfirmedTimelineKind::Champions, champions_key), end_date);
+                    }
+                    None => {
+                        lookup
+                            .end_dates
+                            .remove(&(ConfirmedTimelineKind::Champions, champions_key));
+                    }
+                }
+            }
+            ConfirmedCsvKind::Legend => {
+                let legend_key = indexedEventKey("legend_race", &row.key);
+                lookup.legend.insert(legend_key.clone(), global_date);
+                lookup.preliminary_legend.remove(&legend_key);
+                match row.global_end_date {
+                    Some(end_date) => {
+                        lookup
+                            .end_dates
+                            .insert((ConfirmedTimelineKind::Legend, legend_key), end_date);
+                    }
+                    None => {
+                        lookup
+                            .end_dates
+                            .remove(&(ConfirmedTimelineKind::Legend, legend_key));
+                    }
+                }
+            }
+            ConfirmedCsvKind::Campaign => {
+                let campaign_key = image_key(&row.key);
+                lookup
+                    .csv_campaigns
+                    .insert(campaign_key.clone(), global_date);
+                lookup.preliminary_campaign.remove(&campaign_key);
+                match row.global_end_date {
+                    Some(end_date) => {
+                        lookup
+                            .csv_end_dates
+                            .insert((ConfirmedCsvKind::Campaign, campaign_key), end_date);
+                    }
+                    None => {
+                        lookup
+                            .csv_end_dates
+                            .remove(&(ConfirmedCsvKind::Campaign, campaign_key));
+                    }
+                }
+            }
+            ConfirmedCsvKind::UmaSanpo
+            | ConfirmedCsvKind::HolidayCelebration
+            | ConfirmedCsvKind::LeagueOfHeroes
+            | ConfirmedCsvKind::MastersChallenge
+            | ConfirmedCsvKind::TrainerSkillsTest
+            | ConfirmedCsvKind::FactorResearch
+            | ConfirmedCsvKind::StrongestTeam
+            | ConfirmedCsvKind::RacingCarnival
+            | ConfirmedCsvKind::TrainingScenario => {
+                let campaign_key = image_key(&row.key);
+                lookup
+                    .hidden
+                    .remove(&(ConfirmedCsvKind::Campaign, campaign_key.clone()));
+                lookup.news_events.insert(row.key.clone(), global_date);
+                lookup.preliminary_campaign.remove(&campaign_key);
+                match row.global_end_date {
+                    Some(end_date) => {
+                        lookup.csv_end_dates.insert((row.kind, row.key), end_date);
+                    }
+                    None => {
+                        lookup.csv_end_dates.remove(&(row.kind, row.key));
+                    }
+                }
+            }
+            ConfirmedCsvKind::Anniversary => {
+                if let Some(index) = parseConfirmedAnniversaryIndex(&row.key) {
+                    lookup.anniversary.insert(index, global_date);
+                    lookup.preliminary_anniversary.remove(&index);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn matching_pickup_candidates(actual: &[i64], candidates: &[i64]) -> bool {
@@ -4221,16 +4698,279 @@ fn applyEarlyConfirmations(
     );
 }
 
-/// The timeline's own share of the resource version: its algorithm and the mission campaigns it
-/// reads. The masters and the other store files it reads are hashed beside it.
-pub(crate) fn version_hash() -> String {
+/// The timeline's own share of the resource version: its algorithm, any external confirmed dates
+/// CSV override file, and the mission campaigns it reads. The masters and the other store files
+/// it reads are hashed beside it.
+pub(crate) fn version_hash() -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(format!(
         "timeline_algorithm_version={}\n",
         TIMELINE_ALGORITHM_VERSION
     ));
+    if let Some(csv) = confirmedBannerDatesCsvSource()? {
+        hasher.update(b"# external confirmed dates\n");
+        hasher.update(normalizeConfirmedDatesCsv(&csv).as_bytes());
+    }
+    hasher.update(b"\n# bundled mission campaigns\n");
     hasher.update(store::bytes(StoreFile::TimelineCampaigns));
-    hex::encode(hasher.finalize())
+    Ok(hex::encode(hasher.finalize()))
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn validateConfirmedDatesCsv(input: &str) -> Result<()> {
+    parseConfirmedBannerDates(input).map(|_| ())
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn normalizeConfirmedDatesCsv(value: &str) -> String {
+    let mut normalized = value.replace("\r\n", "\n").replace('\r', "\n");
+    if !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+    normalized
+}
+
+#[allow(non_snake_case)]
+fn confirmedBannerDatesCsvSource() -> Result<Option<String>> {
+    let Ok(path) = env::var("CONFIRMED_BANNER_DATES_PATH") else {
+        return Ok(None);
+    };
+    let path = path.trim();
+    if path.is_empty() || !Path::new(path).exists() {
+        return Ok(None);
+    }
+    let contents = fs::read_to_string(path)
+        .with_context(|| format!("failed to read confirmed banner dates from {path}"))?;
+    Ok(Some(contents))
+}
+
+#[allow(non_snake_case)]
+fn parseConfirmedBannerDates(input: &str) -> Result<Vec<ConfirmedCsvRow>> {
+    let mut dates = Vec::new();
+
+    for (line_index, line) in input.lines().enumerate() {
+        let line_number = line_index + 1;
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        // A leading '-' hides the row, so any dates after the key are ignored.
+        let (excluded, line) = match line.strip_prefix('-') {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, line),
+        };
+
+        let fields = line.split(',').map(str::trim).collect::<Vec<_>>();
+        let min_fields = if excluded { 2 } else { 3 };
+        if !(min_fields..=4).contains(&fields.len()) {
+            anyhow::bail!(
+                "confirmed_global_banner_dates.csv line {line_number} must be type,banner,date-or-hidden[,end-date] or -type,banner"
+            );
+        }
+
+        let kind = parseConfirmedCsvKind(fields[0]).with_context(|| {
+            format!(
+                "invalid confirmed timeline type on line {line_number}: {}",
+                fields[0]
+            )
+        })?;
+        let key = parseConfirmedCsvKey(kind, fields[1]).with_context(|| {
+            format!(
+                "invalid confirmed timeline key on line {line_number}: {}",
+                fields[1]
+            )
+        })?;
+
+        let global_date = if excluded
+            || matches!(
+                fields[2].to_ascii_lowercase().as_str(),
+                "hidden" | "hide" | "excluded" | "exclude"
+            ) {
+            None
+        } else {
+            Some(parseConfirmedGlobalDate(fields[2]).with_context(|| {
+                format!(
+                    "invalid confirmed timeline date or hidden value on line {line_number}: {}",
+                    fields[2]
+                )
+            })?)
+        };
+        let global_end_date = match fields.get(3) {
+            Some(value) if !excluded => Some(
+                parseConfirmedEndDate(kind, global_date, value).with_context(|| {
+                    format!("invalid confirmed timeline end date on line {line_number}: {value}")
+                })?,
+            ),
+            _ => None,
+        };
+
+        dates.push(ConfirmedCsvRow {
+            kind,
+            key,
+            global_date,
+            global_end_date,
+        });
+    }
+
+    Ok(dates)
+}
+
+#[allow(non_snake_case)]
+fn parseConfirmedEndDate(
+    kind: ConfirmedCsvKind,
+    global_date: Option<DateTime<Utc>>,
+    value: &str,
+) -> Result<DateTime<Utc>> {
+    let Some(global_date) = global_date else {
+        anyhow::bail!("hidden rows cannot have an end date");
+    };
+    if kind == ConfirmedCsvKind::Anniversary {
+        anyhow::bail!("anniversary rows cannot have an end date");
+    }
+
+    let end_date = parseConfirmedGlobalDate(value)?;
+    if end_date <= global_date {
+        anyhow::bail!("end date must be after the start date");
+    }
+    Ok(end_date)
+}
+
+#[allow(non_snake_case)]
+fn parseConfirmedCsvKind(value: &str) -> Option<ConfirmedCsvKind> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "character" | "char" => Some(ConfirmedCsvKind::Character),
+        "support" | "support_card" | "support-card" => Some(ConfirmedCsvKind::Support),
+        "paid" | "paid_gacha" | "paid-gacha" => Some(ConfirmedCsvKind::Paid),
+        "story" | "story_event" | "story-event" => Some(ConfirmedCsvKind::Story),
+        "champions" | "champions_meeting" | "champions-meeting" | "champion" => {
+            Some(ConfirmedCsvKind::Champions)
+        }
+        "legend" | "legend_race" | "legend-race" => Some(ConfirmedCsvKind::Legend),
+        "campaign" | "mission_campaign" | "mission-campaign" => Some(ConfirmedCsvKind::Campaign),
+        "uma_sanpo" | "uma-sanpo" | "uma_outing" | "uma-outing" => Some(ConfirmedCsvKind::UmaSanpo),
+        "holiday_celebration" | "holiday-celebration" => Some(ConfirmedCsvKind::HolidayCelebration),
+        "league_of_heroes" | "league-of-heroes" | "loh" => Some(ConfirmedCsvKind::LeagueOfHeroes),
+        "masters_challenge" | "masters-challenge" | "masters" => {
+            Some(ConfirmedCsvKind::MastersChallenge)
+        }
+        "trainer_skills_test" | "trainer-skills-test" | "skills_test" | "skills-test" => {
+            Some(ConfirmedCsvKind::TrainerSkillsTest)
+        }
+        "factor_research" | "factor-research" | "tachyon" => Some(ConfirmedCsvKind::FactorResearch),
+        "strongest_team" | "strongest-team" => Some(ConfirmedCsvKind::StrongestTeam),
+        "racing_carnival" | "racing-carnival" => Some(ConfirmedCsvKind::RacingCarnival),
+        "training_scenario" | "training-scenario" | "scenario" => {
+            Some(ConfirmedCsvKind::TrainingScenario)
+        }
+        "anniversary" | "anniv" | "half_anniversary" | "half-anniversary" => {
+            Some(ConfirmedCsvKind::Anniversary)
+        }
+        _ => None,
+    }
+}
+
+#[allow(non_snake_case)]
+fn parseConfirmedCsvKey(kind: ConfirmedCsvKind, value: &str) -> Option<String> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    match kind {
+        ConfirmedCsvKind::Character | ConfirmedCsvKind::Support | ConfirmedCsvKind::Paid => {
+            parseConfirmedBannerId(value).map(|id| id.to_string())
+        }
+        ConfirmedCsvKind::Story | ConfirmedCsvKind::Campaign => {
+            let key = image_key(value);
+            (!key.is_empty()).then_some(key)
+        }
+        ConfirmedCsvKind::Champions => {
+            let key = indexedEventKey("champions_meeting", value);
+            key.strip_prefix("champions_meeting_")
+                .is_some_and(|suffix| !suffix.is_empty())
+                .then_some(key)
+        }
+        ConfirmedCsvKind::Legend => {
+            let key = indexedEventKey("legend_race", value);
+            key.strip_prefix("legend_race_")
+                .is_some_and(|suffix| !suffix.is_empty())
+                .then_some(key)
+        }
+        ConfirmedCsvKind::UmaSanpo => newsEventConfirmationKey("uma-sanpo", value),
+        ConfirmedCsvKind::HolidayCelebration => {
+            newsEventConfirmationKey("holiday-celebration", value)
+        }
+        ConfirmedCsvKind::LeagueOfHeroes => newsEventConfirmationKey("league-of-heroes", value),
+        ConfirmedCsvKind::MastersChallenge => newsEventConfirmationKey("masters-challenge", value),
+        ConfirmedCsvKind::TrainerSkillsTest => {
+            newsEventConfirmationKey("trainer-skills-test", value)
+        }
+        ConfirmedCsvKind::FactorResearch => newsEventConfirmationKey("factor-research", value),
+        ConfirmedCsvKind::StrongestTeam => newsEventConfirmationKey("strongest-team", value),
+        ConfirmedCsvKind::RacingCarnival => newsEventConfirmationKey("racing-carnival", value),
+        ConfirmedCsvKind::TrainingScenario => newsEventConfirmationKey("training-scenario", value),
+        ConfirmedCsvKind::Anniversary => {
+            parseConfirmedAnniversaryIndex(value).map(|index| index.to_string())
+        }
+    }
+}
+
+#[allow(non_snake_case)]
+fn newsEventConfirmationKey(prefix: &str, value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase().replace('_', "-");
+    if value.is_empty() {
+        return None;
+    }
+    let key = if value.starts_with(prefix) {
+        value
+    } else {
+        format!("{prefix}-{value}")
+    };
+    key.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|suffix| !suffix.is_empty())
+        .then_some(key)
+}
+
+#[allow(non_snake_case)]
+fn parseConfirmedAnniversaryIndex(value: &str) -> Option<u32> {
+    let key = image_key(value)
+        .replace("half_anniversary_", "")
+        .replace("anniversary_", "");
+    let index = key.parse::<u32>().ok()?;
+    (index > 0).then_some(index)
+}
+
+#[allow(non_snake_case)]
+fn parseConfirmedBannerId(value: &str) -> Option<i64> {
+    gachaIdFromImageStem(image_stem(value.trim()))
+}
+
+#[allow(non_snake_case)]
+fn indexedEventKey(prefix: &str, value: &str) -> String {
+    let value = image_key(value);
+    if value.starts_with(prefix) {
+        value
+    } else {
+        format!("{prefix}_{value}")
+    }
+}
+
+#[allow(non_snake_case)]
+fn parseConfirmedGlobalDate(value: &str) -> Result<DateTime<Utc>> {
+    if value.contains('T') {
+        return Ok(DateTime::parse_from_rfc3339(value)
+            .with_context(|| format!("failed to parse confirmed ISO date {value}"))?
+            .with_timezone(&Utc));
+    }
+
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .with_context(|| format!("confirmed date must be YYYY-MM-DD or RFC3339: {value}"))?;
+    Ok(utc_date(date.year(), date.month(), date.day(), 22))
+}
+
+#[allow(non_snake_case)]
+fn gachaIdFromImageStem(stem: &str) -> Option<i64> {
+    stem.rsplit('_').next().unwrap_or(stem).parse().ok()
 }
 
 fn image_key(value: &str) -> String {
@@ -4535,6 +5275,11 @@ fn timeline_anniversaries_through(
 
         if global_date > end_date {
             break;
+        }
+
+        if confirmed_dates.isHidden(ConfirmedCsvKind::Anniversary, &index.to_string()) {
+            index += 1;
+            continue;
         }
 
         anniversaries.push(TimelineAnniversary {
@@ -7967,6 +8712,8 @@ mod tests {
             champions: BTreeMap::new(),
             legend: BTreeMap::new(),
             campaign: BTreeMap::new(),
+            csv_campaigns: BTreeMap::new(),
+            news_events: BTreeMap::new(),
             global_news: BTreeMap::new(),
             anniversary: BTreeMap::new(),
             skipped_characters: BTreeSet::new(),
@@ -7987,6 +8734,8 @@ mod tests {
             preliminary_campaign: BTreeSet::new(),
             preliminary_anniversary: BTreeSet::new(),
             end_dates: BTreeMap::new(),
+            csv_end_dates: BTreeMap::new(),
+            hidden: BTreeSet::new(),
         }
     }
 
@@ -8517,6 +9266,204 @@ mod tests {
             vec!["banner-2023_30150", "support-banner-2023_30151"]
         );
         assert_eq!(summary.merged_event_ids, vec!["support-banner-2023_30155"]);
+    }
+
+    #[allow(non_snake_case)]
+    #[test]
+    fn confirmedDatesCsvParsesFormatsEndDatesAndHides() {
+        let rows = super::parseConfirmedBannerDates(
+            r#"
+            # type,key,date[,end]
+            character,2022_30100.png,2026-06-18,2026-06-28
+            support,2022_30101.webp,2026-06-18
+            paid,50003,2025-11-03T22:00:00Z
+            story,03_brand_new_friend_banner.png,2025-07-16
+            champions,14,2026-06-21
+            legend,legend_race_12,2026-06-07
+            campaign,209.webp,2026-11-10
+            uma_sanpo,2023-04-01,2026-11-15
+            league_of_heroes,2023-05-12,2026-08-15
+            anniversary,1,2025-10-26
+            character,2022_30130.webp,hidden
+            -support,30131,2026-07-02,2026-07-12
+            "#,
+        )
+        .expect("valid confirmed CSV should parse");
+
+        assert_eq!(rows.len(), 12);
+        assert_eq!(rows[0].kind, super::ConfirmedCsvKind::Character);
+        assert_eq!(rows[0].key, "30100");
+        assert_eq!(rows[0].global_date, Some(utc_date(2026, 6, 18, 22)));
+        assert_eq!(rows[0].global_end_date, Some(utc_date(2026, 6, 28, 22)));
+        assert_eq!(rows[2].kind, super::ConfirmedCsvKind::Paid);
+        assert_eq!(rows[2].global_date, Some(utc_date(2025, 11, 3, 22)));
+        assert_eq!(rows[4].key, "champions_meeting_14");
+        assert_eq!(rows[5].key, "legend_race_12");
+        assert_eq!(rows[6].key, "209");
+        assert_eq!(rows[7].key, "uma-sanpo-2023-04-01");
+        assert_eq!(rows[8].key, "league-of-heroes-2023-05-12");
+        assert_eq!(rows[9].key, "1");
+        assert_eq!(rows[10].global_date, None);
+        assert_eq!(rows[11].kind, super::ConfirmedCsvKind::Support);
+        assert_eq!(rows[11].key, "30131");
+        assert_eq!(rows[11].global_date, None);
+        assert_eq!(rows[11].global_end_date, None);
+
+        for invalid in [
+            "character,30130",
+            "character,30104,hidden,2026-07-12",
+            "character,30104,2026-07-12,2026-07-02",
+            "anniversary,1,2025-10-26,2025-11-10",
+            "character,30104,2026-07-02,2026-07-12,2026-07-20",
+            "champions,,2026-06-21",
+            "league_of_heroes,,2026-08-15",
+            "campaign,.webp,2026-11-10",
+        ] {
+            assert!(
+                super::parseConfirmedBannerDates(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[allow(non_snake_case)]
+    #[test]
+    fn confirmedDatesCsvPromotesPreliminaryAndRestoresSkippedBanners() {
+        let mut lookup = empty_confirmed_date_lookup();
+        lookup.character.insert(90002, utc_date(2026, 12, 1, 22));
+        lookup.preliminary_characters.insert(90002);
+        lookup.skipped_characters.insert(90004);
+        lookup.absorbed_characters.insert(90004);
+        lookup.merged_character_gachas.insert(90002, vec![90004]);
+        lookup.support.insert(90003, utc_date(2026, 11, 20, 22));
+        lookup.anniversary.insert(4, utc_date(2026, 11, 20, 22));
+        lookup.preliminary_anniversary.insert(4);
+
+        super::applyConfirmedDatesCsv(
+            &mut lookup,
+            r#"
+            character,90002,2026-12-03,2026-12-13
+            character,90004,2026-12-10
+            -support,90003
+            anniversary,4,2026-11-26
+            "#,
+        )
+        .expect("CSV overrides should apply");
+
+        let banner = test_timeline_character_banner(90002, vec![100101]);
+        let event = super::character_event(&banner, &BTreeMap::new(), &lookup, &[], 1.0);
+        assert!(event.is_confirmed);
+        assert!(!event.is_preliminary);
+        assert_eq!(event.prediction.kind, PredictionKind::Confirmed);
+        assert_eq!(event.global_release_date, utc_date(2026, 12, 3, 22));
+        assert_eq!(event.estimated_end_date, utc_date(2026, 12, 13, 22));
+        assert_eq!(event.banner_duration_days, 10);
+        assert_eq!(latest_closed_global_month(&lookup), Some((2026, 12)));
+
+        assert!(!lookup.skipped_characters.contains(&90004));
+        assert!(!lookup.absorbed_characters.contains(&90004));
+        assert!(!lookup.merged_character_gachas.contains_key(&90002));
+        assert!(lookup.isHiddenBanner(super::ConfirmedCsvKind::Support, 90003));
+        assert!(!lookup.support.contains_key(&90003));
+        assert!(!lookup.preliminary_anniversary.contains(&4));
+        assert_eq!(
+            lookup.anniversary.get(&4),
+            Some(&utc_date(2026, 11, 26, 22))
+        );
+
+        // A later row without an end date falls back to the projected end.
+        super::applyConfirmedDatesCsv(&mut lookup, "character,90002,2026-12-03\n")
+            .expect("second CSV row should apply");
+        let event = super::character_event(&banner, &BTreeMap::new(), &lookup, &[], 1.0);
+        assert_eq!(event.banner_duration_days, 6);
+        assert_eq!(event.estimated_end_date, utc_date(2026, 12, 10, 22));
+    }
+
+    #[allow(non_snake_case)]
+    #[test]
+    fn confirmedDatesCsvOverridesNewsAndCampaignEvents() {
+        let mut lookup = empty_confirmed_date_lookup();
+        lookup.campaign.insert(
+            "uma-sanpo-2023-04-01".to_string(),
+            utc_date(2026, 11, 1, 22),
+        );
+        lookup
+            .preliminary_campaign
+            .insert("uma-sanpo-2023-04-01".to_string());
+
+        super::applyConfirmedDatesCsv(
+            &mut lookup,
+            r#"
+            uma_sanpo,2023-04-01,2026-11-15,2026-11-25
+            campaign,209,2026-11-10,2026-11-20
+            "#,
+        )
+        .expect("campaign/news CSV should apply");
+
+        let news_event = crate::generators::jp_events::NewsTimelineEvent {
+            key: "uma-sanpo-2023-04-01".to_string(),
+            kind: crate::generators::jp_events::NewsTimelineKind::UmaSanpo,
+            title: "Let's Go! Uma Outing!".to_string(),
+            start_at: utc_date(2023, 4, 1, 3),
+            end_at: utc_date(2023, 4, 10, 3),
+            image_url: None,
+            description: None,
+            source_post_id: 999_999,
+        };
+        let emitted_news = super::news_timeline_event(
+            &news_event,
+            &lookup,
+            &[],
+            &FamilyAdjustmentModels {
+                models: BTreeMap::new(),
+            },
+            1.0,
+        );
+        assert!(emitted_news.is_confirmed);
+        assert!(!emitted_news.is_preliminary);
+        assert_eq!(emitted_news.global_release_date, utc_date(2026, 11, 15, 22));
+        assert_eq!(emitted_news.estimated_end_date, utc_date(2026, 11, 25, 22));
+
+        let campaign = TimelineCampaign {
+            campaign_id: 209,
+            jp_mission_event_id: None,
+            global_mission_event_id: None,
+            jp_title: None,
+            mission_fingerprint: None,
+            image: "209.webp".to_string(),
+            start_at: utc_date(2023, 2, 1, 3),
+            end_at: utc_date(2023, 2, 14, 3),
+            title: Some("Special Missions".to_string()),
+            description: None,
+            image_url: None,
+            image_path: None,
+            source_post_id: None,
+            confirmed_global_start: Some(utc_date(2026, 11, 1, 22)),
+            confirmed_global_end: Some(utc_date(2026, 11, 5, 22)),
+        };
+        let emitted_campaign = super::campaign_event(
+            &campaign,
+            &lookup,
+            &[],
+            &FamilyAdjustmentModels {
+                models: BTreeMap::new(),
+            },
+            1.0,
+        );
+        assert!(emitted_campaign.is_confirmed);
+        assert_eq!(
+            emitted_campaign.global_release_date,
+            utc_date(2026, 11, 10, 22)
+        );
+        assert_eq!(
+            emitted_campaign.estimated_end_date,
+            utc_date(2026, 11, 20, 22)
+        );
+
+        super::applyConfirmedDatesCsv(&mut lookup, "-uma_sanpo,2023-04-01\n-campaign,209\n")
+            .expect("hide rows should apply");
+        assert!(lookup.isHiddenNewsEvent(&news_event));
+        assert!(lookup.isHiddenCampaign(&campaign));
     }
 
     fn assert_webp_reference(image: &str) {
