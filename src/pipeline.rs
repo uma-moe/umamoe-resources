@@ -139,7 +139,10 @@ fn global_version(
     master_sha256: &str,
 ) -> Result<(String, BTreeMap<String, String>)> {
     let mut inputs = BTreeMap::new();
-    inputs.insert("timeline".to_string(), generators::timeline::version_hash());
+    inputs.insert(
+        "timeline".to_string(),
+        generators::timeline::version_hash()?,
+    );
     inputs.insert(
         "jp_events".to_string(),
         generators::jp_events::version_hash(),
