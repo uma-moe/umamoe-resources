@@ -129,6 +129,7 @@ pub fn generate_all(
         output("planner_core.json", planner.core)?,
         output("planner_income.json", planner.income)?,
         output("planner_rewards.json", planner.rewards)?,
+        output("planner_gacha_pools.json", planner.gacha_pools)?,
     ];
     for shard in planner.gacha_shards {
         protected.push(output(

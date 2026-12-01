@@ -9,7 +9,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const ALGORITHM_VERSION: u8 = 41;
+mod gacha_pools;
+
+pub use gacha_pools::PlannerGachaPools;
+use gacha_pools::{encodePools, PoolMember, ScoutPool};
+
+const ALGORITHM_VERSION: u8 = 42;
 const STANDARD_PICKUP_RATE: f64 = 0.0075;
 const STANDARD_RARITY_RATES: [(i64, f64); 3] = [(3, 0.03), (2, 0.18), (1, 0.79)];
 const JEWEL_CATEGORY: i64 = 90;
@@ -39,6 +44,7 @@ pub struct GeneratedPlanner {
     pub income: PlannerIncome,
     pub rewards: PlannerRewards,
     pub gacha_shards: Vec<PlannerGachaShard>,
+    pub gacha_pools: PlannerGachaPools,
     linked_event_ids: BTreeSet<String>,
     reward_event_ids: BTreeSet<String>,
     linked_gacha_ids: BTreeSet<i64>,
@@ -413,6 +419,10 @@ struct GachaAccumulator {
     pickups: Vec<PlannerPickup>,
     featured_pickups: Vec<PlannerPickup>,
     rarity_rates: Vec<PlannerRarityRate>,
+    /// A standard scout's `gacha_available` rows in table order. Only a master has them, the
+    /// store's catalogue does not.
+    #[serde(skip)]
+    pool_members: Vec<PoolMember>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -624,6 +634,7 @@ pub fn generate(
         )?;
     }
     let free_pull_campaigns = apply_news_free_pulls(&archive, &timeline_links, &mut gachas);
+    let gacha_pools = plannerGachaPools(&gachas, &timeline_links);
 
     let default_cost = mode(
         gachas
@@ -801,10 +812,44 @@ pub fn generate(
             news_details,
         },
         gacha_shards,
+        gacha_pools,
         linked_event_ids,
         reward_event_ids,
         linked_gacha_ids,
     })
+}
+
+/// The pool of every standard scout a master describes, chained in the order the shards list
+/// their banners.
+#[allow(non_snake_case)]
+fn plannerGachaPools(
+    gachas: &BTreeMap<i64, GachaAccumulator>,
+    timeline_links: &BTreeMap<i64, TimelineLink>,
+) -> PlannerGachaPools {
+    let mut scouts = gachas
+        .iter()
+        .filter(|(_, gacha)| !gacha.pool_members.is_empty())
+        .filter_map(|(gacha_id, gacha)| {
+            let link = timeline_links.get(gacha_id)?;
+            Some((link.start_date.as_str(), *gacha_id, gacha))
+        })
+        .collect::<Vec<_>>();
+    scouts.sort_by_key(|(start_date, gacha_id, _)| (*start_date, *gacha_id));
+
+    encodePools(
+        ALGORITHM_VERSION,
+        scouts.into_iter().map(|(_, gacha_id, gacha)| ScoutPool {
+            gacha_id,
+            card_type: gacha.card_type,
+            members: &gacha.pool_members,
+            featured: gacha
+                .featured_pickups
+                .iter()
+                .chain(&gacha.pickups)
+                .map(|pickup| pickup.pickup_id)
+                .collect(),
+        }),
+    )
 }
 
 /// Future story events are a stable recurring reward source. Global master data
@@ -1537,6 +1582,7 @@ fn load_gachas(
             rate: odds as f64 / 1_000_000.0,
         });
     }
+    loadPoolMembers(connection, &mut gachas)?;
     if sqlite_table_exists(connection, "gacha_stepup")? {
         let mut statement = connection.prepare(
             "SELECT s.stepup_id, s.target_gacha_id, d.card_type, d.cost_single, d.draw_limit,
@@ -1636,6 +1682,45 @@ fn load_gachas(
     discard_mismatched_master_gachas(timeline_links, &mut gachas);
     seed_timeline_gacha_fallbacks(timeline_links, &mut gachas);
     Ok(gachas)
+}
+
+/// Gives each standard scout (type 3) every card it can draw. The table's row order is kept
+/// because it carries how the cards outside the pickups share their odds.
+#[allow(non_snake_case)]
+fn loadPoolMembers(
+    connection: &Connection,
+    gachas: &mut BTreeMap<i64, GachaAccumulator>,
+) -> Result<()> {
+    let mut statement = connection.prepare(
+        r#"
+        SELECT available.gacha_id, available.card_id, available.rarity, available.odds
+        FROM gacha_available AS available
+        JOIN gacha_data AS data
+          ON data.id = available.gacha_id
+        WHERE data.type = 3
+          AND data.card_type IN (1, 2)
+        ORDER BY available.gacha_id, available.rowid
+        "#,
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            PoolMember {
+                card_id: row.get(1)?,
+                rarity: row.get(2)?,
+                odds: row.get(3)?,
+            },
+        ))
+    })?;
+
+    for row in rows {
+        let (gacha_id, member) = row?;
+        if let Some(gacha) = gachas.get_mut(&gacha_id) {
+            gacha.pool_members.push(member);
+        }
+    }
+
+    Ok(())
 }
 
 /// The cards each select gacha lets the player pick its rate-ups from, by gacha, with the pulls
@@ -13172,5 +13257,164 @@ mod tests {
             Some("global_early_master")
         );
         assert_eq!(early_gacha.free_pulls_confidence, Some("preliminary"));
+    }
+
+    /// A master with the scouts `rows` insert. `gacha_available` is (gacha, card, rarity, odds, pickup).
+    #[allow(non_snake_case)]
+    fn scoutMaster(rows: &str) -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                r#"
+                CREATE TABLE gacha_data (id INTEGER, card_type INTEGER, type INTEGER, cost_single INTEGER);
+                CREATE TABLE gacha_available (gacha_id INTEGER, card_id INTEGER, rarity INTEGER, odds INTEGER, is_pickup INTEGER);
+                CREATE TABLE gacha_exchange (gacha_id INTEGER, card_id INTEGER, pay_item_num INTEGER);
+                {rows}
+                "#
+            ))
+            .unwrap();
+        connection
+    }
+
+    #[allow(non_snake_case)]
+    fn scoutLinks(scouts: &[(i64, &str, i64)]) -> BTreeMap<i64, TimelineLink> {
+        scouts
+            .iter()
+            .map(|(gacha_id, start_date, pickup_card_id)| {
+                let link = TimelineLink {
+                    event_id: format!("banner-{gacha_id}"),
+                    banner_kind: "character".to_string(),
+                    start_date: start_date.to_string(),
+                    end_date: start_date.to_string(),
+                    jp_start_date: start_date.to_string(),
+                    pickup_card_ids: vec![*pickup_card_id],
+                    gacha_type: 3,
+                    is_paid: false,
+                };
+                (*gacha_id, link)
+            })
+            .collect()
+    }
+
+    #[allow(non_snake_case)]
+    fn memberIds(gacha: &GachaAccumulator) -> Vec<i64> {
+        gacha
+            .pool_members
+            .iter()
+            .map(|member| member.card_id)
+            .collect()
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn standardScoutsKeepEveryCardInTableOrder() {
+        let master = scoutMaster(
+            r#"
+            INSERT INTO gacha_data VALUES (30104, 1, 3, 150), (30105, 1, 5, 150);
+            INSERT INTO gacha_available VALUES
+                (30104, 100301, 3, 11250, 0),
+                (30104, 100101, 3, 11250, 0),
+                (30104, 100702, 3, 7500, 1),
+                (30104, 100401, 2, 180000, 0),
+                (30104, 100201, 1, 790000, 0),
+                (30105, 100101, 3, 30000, 0),
+                (30105, 100401, 2, 970000, 0);
+            "#,
+        );
+        let links = scoutLinks(&[
+            (30104, "2026-07-01T00:00:00Z", 100702),
+            (30105, "2026-07-02T00:00:00Z", 100101),
+        ]);
+
+        let gachas = load_gachas(&master, &links).unwrap();
+
+        let scout = &gachas[&30104];
+        assert_eq!(
+            memberIds(scout),
+            vec![100301, 100101, 100702, 100401, 100201]
+        );
+        assert_eq!(
+            scout
+                .pool_members
+                .iter()
+                .map(|member| (member.rarity, member.odds))
+                .collect::<Vec<_>>(),
+            vec![(3, 11250), (3, 11250), (3, 7500), (2, 180000), (1, 790000)]
+        );
+        let anniversary_scout = &gachas[&30105];
+        assert!(anniversary_scout.pool_members.is_empty());
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn mergedGachasKeepThePoolOfTheMasterTheyCameFrom() {
+        let scout = |gacha_id: i64, pickup: i64, other: i64| {
+            format!(
+                "INSERT INTO gacha_data VALUES ({gacha_id}, 1, 3, 150);
+                 INSERT INTO gacha_available VALUES
+                     ({gacha_id}, {pickup}, 3, 7500, 1), ({gacha_id}, {other}, 3, 22500, 0);"
+            )
+        };
+        let live = scoutMaster(&scout(30101, 100101, 100001));
+        let early =
+            scoutMaster(&[scout(30101, 100101, 100002), scout(30102, 100201, 100002)].concat());
+        let jp = scoutMaster(
+            &[
+                scout(30101, 100101, 100003),
+                scout(30102, 100201, 100003),
+                scout(30103, 100301, 100003),
+            ]
+            .concat(),
+        );
+        let links = scoutLinks(&[
+            (30101, "2026-07-01T00:00:00Z", 100101),
+            (30102, "2026-07-08T00:00:00Z", 100201),
+            (30103, "2026-07-15T00:00:00Z", 100301),
+        ]);
+
+        let gachas =
+            super::loadGachasWithEarlyAndJp(&live, Some(&early), Some(&jp), &links).unwrap();
+
+        assert_eq!(gachas[&30101].provenance, Some("global_master"));
+        assert_eq!(memberIds(&gachas[&30101]), vec![100101, 100001]);
+        assert_eq!(gachas[&30102].provenance, Some("global_early_master"));
+        assert_eq!(memberIds(&gachas[&30102]), vec![100201, 100002]);
+        assert_eq!(gachas[&30103].provenance, Some("jp_master"));
+        assert_eq!(memberIds(&gachas[&30103]), vec![100301, 100003]);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn gachaPoolsChainInBannerOrder() {
+        // Global runs 30110 before 30108, so the pools chain by start date, not by id.
+        let master = scoutMaster(
+            r#"
+            INSERT INTO gacha_data VALUES (30108, 1, 3, 150), (30110, 1, 3, 150);
+            INSERT INTO gacha_available VALUES
+                (30110, 100101, 3, 11250, 0),
+                (30110, 100201, 3, 11250, 0),
+                (30110, 100301, 3, 7500, 1),
+                (30108, 100101, 3, 7500, 0),
+                (30108, 100201, 3, 7500, 0),
+                (30108, 100301, 3, 7500, 0),
+                (30108, 100401, 3, 7500, 1);
+            "#,
+        );
+        let links = scoutLinks(&[
+            (30108, "2026-08-01T00:00:00Z", 100401),
+            (30110, "2026-07-01T00:00:00Z", 100301),
+        ]);
+        let gachas = load_gachas(&master, &links).unwrap();
+
+        let pools = super::plannerGachaPools(&gachas, &links);
+
+        assert!(pools.support.is_empty());
+        assert_eq!(
+            serde_json::to_value(&pools.character).unwrap(),
+            json!([
+                { "gacha_id": 30110, "changes": [{ "rarity": 3, "members": [100101, 100201, 100301] }] },
+                { "gacha_id": 30108, "changes": [{ "rarity": 3, "added": [100401] }] }
+            ])
+        );
     }
 }
