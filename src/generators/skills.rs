@@ -21,7 +21,8 @@ struct DbSkill {
 pub fn generate(connection: &Connection) -> Result<Value> {
     let db_skills = load_db_skills(connection)?;
     let (unique_skill_ids, inherited_skill_ids) = load_unique_skill_ids(connection)?;
-    let character_skill_ids = load_character_skill_ids(connection)?;
+    let mut character_skill_ids = load_character_skill_ids(connection)?;
+    let evolves_from = loadSkillUpgrades(connection, &mut character_skill_ids)?;
     let support_skill_ids = load_support_skill_ids(connection)?;
     let mut entries = Vec::with_capacity(db_skills.len());
 
@@ -65,6 +66,9 @@ pub fn generate(connection: &Connection) -> Result<Value> {
                 "conditions".to_string(),
                 Value::String(skill.conditions.clone()),
             );
+        }
+        if let Some(base_skill_id) = evolves_from.get(&skill.skill_id) {
+            entry.insert("evolves_from".to_string(), Value::from(*base_skill_id));
         }
         if let Some(character_ids) = character_skill_ids.get(&skill.skill_id) {
             entry.insert(
@@ -173,7 +177,7 @@ fn load_db_skills(connection: &Connection) -> Result<BTreeMap<i64, DbSkill>> {
             })
             .or_insert_with(|| DbSkill {
                 skill_id,
-                rarity: 1,
+                rarity: if skill_id >= 100_000_000 { 6 } else { 1 },
                 name: Some(name),
                 description,
                 base_cost,
@@ -273,4 +277,231 @@ fn load_support_skill_ids(connection: &Connection) -> Result<BTreeMap<i64, BTree
         }
     }
     Ok(support_skill_ids)
+}
+
+fn hasTable(connection: &Connection, table: &str) -> Result<bool> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![table],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
+
+/// Maps evolved skills to their base skill ID and records owning cards on `character_skill_ids`.
+/// Older masters predate the upgrade tables, so each table is read only when present.
+fn loadSkillUpgrades(
+    connection: &Connection,
+    character_skill_ids: &mut BTreeMap<i64, BTreeSet<i64>>,
+) -> Result<BTreeMap<i64, i64>> {
+    let mut evolves_from = BTreeMap::new();
+
+    if hasTable(connection, "skill_upgrade_description")? {
+        let mut statement = connection.prepare(
+            r#"
+            SELECT u.card_id, u.skill_id, a.skill_id
+            FROM skill_upgrade_description u
+            LEFT JOIN card_data c
+                ON c.id = u.card_id
+            LEFT JOIN available_skill_set a
+                ON a.available_skill_set_id = c.available_skill_set_id
+               AND a.need_rank = u.rank
+            WHERE u.skill_id > 0
+            ORDER BY u.skill_id, u.card_id
+            "#,
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (card_id, skill_id, base_skill_id) = row?;
+            if card_id > 0 {
+                character_skill_ids
+                    .entry(skill_id)
+                    .or_default()
+                    .insert(card_id);
+            }
+            if let Some(base_skill_id) = base_skill_id.filter(|id| *id > 0) {
+                evolves_from.entry(skill_id).or_insert(base_skill_id);
+            }
+        }
+    }
+
+    if hasTable(connection, "skill_upgrade_speciality")? {
+        let mut statement = connection.prepare(
+            r#"
+            SELECT skill_id, base_skill_id
+            FROM skill_upgrade_speciality
+            WHERE skill_id > 0 AND base_skill_id > 0
+            ORDER BY skill_id
+            "#,
+        )?;
+        let rows =
+            statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (skill_id, base_skill_id) = row?;
+            evolves_from.entry(skill_id).or_insert(base_skill_id);
+        }
+    }
+
+    if hasTable(connection, "skill_upgrade_succession_skill")? {
+        let mut statement = connection.prepare(
+            r#"
+            SELECT card_id, skill_id, base_skill_id
+            FROM skill_upgrade_succession_skill
+            WHERE skill_id > 0
+            ORDER BY skill_id, card_id
+            "#,
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (card_id, skill_id, base_skill_id) = row?;
+            if card_id > 0 {
+                character_skill_ids
+                    .entry(skill_id)
+                    .or_default()
+                    .insert(card_id);
+            }
+            if base_skill_id > 0 {
+                evolves_from.entry(skill_id).or_insert(base_skill_id);
+            }
+        }
+    }
+
+    Ok(evolves_from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate;
+    use rusqlite::Connection;
+
+    fn baseSchema(connection: &Connection) {
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE skill_data (
+                    id INTEGER PRIMARY KEY,
+                    rarity INTEGER,
+                    condition_1 TEXT,
+                    icon_id INTEGER,
+                    disp_order INTEGER,
+                    unique_skill_id_1 INTEGER DEFAULT 0,
+                    unique_skill_id_2 INTEGER DEFAULT 0
+                );
+                CREATE TABLE text_data (
+                    category INTEGER,
+                    "index" INTEGER,
+                    text TEXT
+                );
+                CREATE TABLE single_mode_skill_need_point (
+                    id INTEGER PRIMARY KEY,
+                    need_skill_point INTEGER
+                );
+                CREATE TABLE card_data (
+                    id INTEGER PRIMARY KEY,
+                    available_skill_set_id INTEGER
+                );
+                CREATE TABLE available_skill_set (
+                    available_skill_set_id INTEGER,
+                    skill_id INTEGER,
+                    need_rank INTEGER
+                );
+                CREATE TABLE support_card_data (
+                    id INTEGER PRIMARY KEY,
+                    skill_set_id INTEGER
+                );
+                CREATE TABLE skill_set (
+                    id INTEGER PRIMARY KEY,
+                    skill_id1 INTEGER DEFAULT 0,
+                    skill_id2 INTEGER DEFAULT 0,
+                    skill_id3 INTEGER DEFAULT 0,
+                    skill_id4 INTEGER DEFAULT 0,
+                    skill_id5 INTEGER DEFAULT 0,
+                    skill_id6 INTEGER DEFAULT 0,
+                    skill_id7 INTEGER DEFAULT 0,
+                    skill_id8 INTEGER DEFAULT 0,
+                    skill_id9 INTEGER DEFAULT 0,
+                    skill_id10 INTEGER DEFAULT 0
+                );
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn emitsCharacterIdsAndEvolvesFromForEvolvedSkills() {
+        let connection = Connection::open_in_memory().unwrap();
+        baseSchema(&connection);
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE skill_upgrade_description (
+                    id INTEGER PRIMARY KEY,
+                    card_id INTEGER,
+                    rank INTEGER,
+                    skill_id INTEGER
+                );
+                INSERT INTO card_data VALUES (100101, 100101);
+                INSERT INTO available_skill_set VALUES (100101, 201351, 3);
+                INSERT INTO single_mode_skill_need_point VALUES (201351, 180);
+                INSERT INTO skill_data VALUES
+                    (201351, 2, 'running_style==2', 20022, 2080, 0, 0),
+                    (100101111, 6, 'running_style==2', 20026, 20800, 0, 0);
+                INSERT INTO text_data VALUES
+                    (47, 201351, 'Gourmand'),
+                    (47, 100101111, 'Gluttonous Ruler'),
+                    (47, 100202111, 'Upcoming Evo');
+                INSERT INTO skill_upgrade_description VALUES (100101111, 100101, 3, 100101111);
+                "#,
+            )
+            .unwrap();
+
+        let skills = generate(&connection).unwrap();
+        let list = skills.as_array().unwrap();
+        let evo = list
+            .iter()
+            .find(|entry| entry["skill_id"] == 100101111)
+            .unwrap();
+        assert_eq!(evo["rarity"], 6);
+        assert_eq!(evo["evolves_from"], 201351);
+        assert_eq!(evo["character_ids"], serde_json::json!([100101]));
+        assert!(evo.get("base_cost").is_none());
+
+        let upcoming = list
+            .iter()
+            .find(|entry| entry["skill_id"] == 100202111)
+            .unwrap();
+        assert_eq!(upcoming["rarity"], 6);
+    }
+
+    #[test]
+    fn generatesWithoutUpgradeTablesOnLegacyMasters() {
+        let connection = Connection::open_in_memory().unwrap();
+        baseSchema(&connection);
+        connection
+            .execute_batch(
+                r#"
+                INSERT INTO skill_data VALUES (200351, 2, 'always==1', 20022, 1000, 0, 0);
+                INSERT INTO text_data VALUES (47, 200351, 'Swinging Maestro');
+                "#,
+            )
+            .unwrap();
+
+        let skills = generate(&connection).unwrap();
+        let list = skills.as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["skill_id"], 200351);
+        assert!(list[0].get("evolves_from").is_none());
+    }
 }
