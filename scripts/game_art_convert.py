@@ -3,11 +3,11 @@
 The resources service decrypts each bundle and sends a job list as JSON on stdin:
 {"jobs": [{"bundle": "<path>", "dependencies": ["<path>"], "outputs": [{"object": "<name>", "key": "<bucket key>", "path": "<path>",
 "format": "webp" | "png" | "glb" | "json", "size": [width, height] | null,
-"art_size": [width, height] | null}]}]}
+"art_size": [width, height] | null, "trim"?: bool}]}]}
 `dependencies` are loaded with the bundle, such as the texture an atlas's sprites draw from or
 the meshes, materials and textures a track prefab draws.
 `size` null keeps the picture's own size. `art_size` is the art's real shape when it is centred
-on a larger served canvas.
+on a larger served canvas. `trim` crops fully transparent outer borders using the alpha channel.
 A `glb` output exports the job's `model`, its textures embedded, by its `kind`:
 - "scenery", with `game_art_model`: {"prefabs": [{"object", "bundle"}], "runtime_textures":
   [{"name", "key", "bundle"}], "components": bool}. The prefabs are drawn side by side, such as a
@@ -168,8 +168,18 @@ def pick_image(
 
 
 def fit_image(
-    image: Image.Image, size: list[int] | None, art_size: list[int] | None
+    image: Image.Image,
+    size: list[int] | None,
+    art_size: list[int] | None,
+    trim: bool = False,
 ) -> Image.Image:
+    if trim:
+        rgba = image.convert("RGBA")
+        # Check alpha only: compressed textures often keep non-zero RGB behind transparent pixels.
+        bbox = rgba.getchannel("A").getbbox()
+        if bbox is not None:
+            image = rgba.crop(bbox)
+
     if size is None:
         return image
 
@@ -186,7 +196,9 @@ def fit_image(
 
 
 def save_image(image: Image.Image, output: dict[str, Any]) -> None:
-    image = fit_image(image, output.get("size"), output.get("art_size"))
+    image = fit_image(
+        image, output.get("size"), output.get("art_size"), bool(output.get("trim", False))
+    )
 
     if output["format"] == "png":
         image.save(output["path"], "PNG", optimize=True)

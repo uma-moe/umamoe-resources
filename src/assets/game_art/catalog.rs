@@ -535,6 +535,9 @@ fn fillPattern(template: &str, captures: &[(&str, &str)]) -> String {
     let mut filled = template.to_string();
     for (placeholder, digits) in captures {
         filled = filled.replace(&format!("{{{placeholder}}}"), digits);
+        let unpadded = digits.trim_start_matches('0');
+        let unpadded = if unpadded.is_empty() { "0" } else { unpadded };
+        filled = filled.replace(&format!("{{{placeholder}:int}}"), unpadded);
     }
     filled
 }
@@ -1025,6 +1028,35 @@ mod tests {
     }
 
     #[test]
+    fn scenarioLogosAndSkillPointsBadgeResolveWithTrimmedFit() {
+        let catalog = Catalog::fromOutfits(&[]);
+
+        let grandmasters = catalog.outputs("single/banner/bnr_005").unwrap();
+        let scenario15 = catalog.outputs("single/banner/bnr_015").unwrap();
+        let skill_points = catalog
+            .outputs("uianimation/flash/singlemode/pf_fl_singlemode_badge_knack00")
+            .unwrap();
+
+        assert_eq!(grandmasters.len(), 1);
+        assert_eq!(grandmasters[0].key, "art/scenarios/5/logo.webp");
+        assert_eq!(grandmasters[0].object, "bnr_005");
+        assert_eq!(grandmasters[0].fit, Fit::Trim);
+
+        assert_eq!(scenario15[0].key, "art/scenarios/15/logo.webp");
+        assert_eq!(scenario15[0].fit, Fit::Trim);
+
+        assert_eq!(keys(&catalog, "single/banner/bnr_005_text"), None);
+        assert_eq!(keys(&catalog, "single/banner/bnr_008_01"), None);
+        assert_eq!(keys(&catalog, "single/banner/bnr_ico_005"), None);
+        assert_eq!(keys(&catalog, "single/banner/bnr_chara_big_005"), None);
+
+        assert_eq!(skill_points.len(), 1);
+        assert_eq!(skill_points[0].key, "art/ui/skill-points.webp");
+        assert_eq!(skill_points[0].object, "utx_obj_knack00");
+        assert_eq!(skill_points[0].fit, Fit::Trim);
+    }
+
+    #[test]
     fn categoriesComeFromTheGamePathsTheTrackCategoryAndTheShaders() {
         assert_eq!(
             catalogCategories(),
@@ -1036,6 +1068,7 @@ mod tests {
                 "outgame",
                 "race",
                 "shader",
+                "single",
                 "supportcard",
                 "uianimation"
             ]
