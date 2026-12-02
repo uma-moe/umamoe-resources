@@ -197,6 +197,8 @@ pub(super) struct ArtFamily {
 pub(super) enum Fit {
     /// Kept as drawn, as atlas sprites already are.
     Native,
+    /// Transparent margins are cropped so logos and badges fill their box without view boxes.
+    Trim,
     /// Resized to this width and height; the game squeezes textures to powers of two.
     Resize(u32, u32),
     /// Resized to `art` and centred on a transparent canvas of `size`, for art narrower than it.
@@ -219,11 +221,27 @@ impl ArtOutput {
         }
     }
 
+    const fn trimmed(path: &'static str) -> Self {
+        Self {
+            object: None,
+            path,
+            fit: Fit::Trim,
+        }
+    }
+
     const fn named(object: &'static str, path: &'static str) -> Self {
         Self {
             object: Some(object),
             path,
             fit: Fit::Native,
+        }
+    }
+
+    const fn namedTrimmed(object: &'static str, path: &'static str) -> Self {
+        Self {
+            object: Some(object),
+            path,
+            fit: Fit::Trim,
         }
     }
 
@@ -285,6 +303,18 @@ pub(super) const ART_FAMILIES: &[ArtFamily] = &[
     ArtFamily {
         source: "item/item_icon_{item}",
         outputs: &[ArtOutput::resized("art/items/{item}.webp", (128, 128))],
+    },
+    ArtFamily {
+        source: "single/banner/bnr_{scenario}",
+        outputs: &[ArtOutput::trimmed("art/scenarios/{scenario:int}/logo.webp")],
+    },
+    // Training hint / skill point badge shared across Global and JP career UIs.
+    ArtFamily {
+        source: "uianimation/flash/singlemode/pf_fl_singlemode_badge_knack00",
+        outputs: &[ArtOutput::namedTrimmed(
+            "utx_obj_knack00",
+            "art/ui/skill-points.webp",
+        )],
     },
     // High-res support card rarity shields (128 px), beside the smaller atlas/common icons.
     ArtFamily {
@@ -1349,6 +1379,8 @@ pub(super) struct ConvertOutput<'a> {
     /// Absent to keep the picture's own size.
     pub(super) size: Option<[u32; 2]>,
     pub(super) art_size: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) trim: bool,
 }
 
 #[derive(Deserialize)]

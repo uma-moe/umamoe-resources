@@ -20,7 +20,16 @@ const INDEX_FILE: &str = "index.json";
 
 /// Folders below `art/` listed file by file, for browsing; nothing needs them to load an uma.
 const LIBRARY_FOLDERS: &[&str] = &[
-    "motions", "effects", "props", "cutins", "skills", "races", "items", "ui", "gacha",
+    "motions",
+    "effects",
+    "props",
+    "cutins",
+    "scenarios",
+    "skills",
+    "races",
+    "items",
+    "ui",
+    "gacha",
 ];
 
 const SHARED_SCENERY_FOLDER: &str = "racecourses/shared";
@@ -1159,6 +1168,32 @@ mod tests {
         assert_eq!(
             gates,
             json!({"schema": 1, "files": ["/art/gacha/gates/support-bookmarks.webp"]})
+        );
+    }
+
+    #[test]
+    fn scenariosLibraryFolderIsIndexedInRootAndByScenarioId() {
+        let catalog = catalog();
+        let layout = Layout::new(&catalog, &sources());
+        let mut state = ArtState::default();
+        state.files.insert(
+            "single/banner/bnr_005".to_string(),
+            record("art/scenarios/5/logo.webp", &[]),
+        );
+
+        let documents = directoryDocuments(&catalog, &layout, &state).unwrap();
+        let root = document(&documents, "art/index.json");
+        let scenarios = document(&documents, "art/scenarios/index.json");
+        let grandmasters = document(&documents, "art/scenarios/5/index.json");
+
+        assert_eq!(root["sections"]["scenarios"], "/art/scenarios/index.json");
+        assert_eq!(
+            scenarios,
+            json!({"schema": 1, "folders": ["/art/scenarios/5/index.json"]})
+        );
+        assert_eq!(
+            grandmasters,
+            json!({"schema": 1, "files": ["/art/scenarios/5/logo.webp"]})
         );
     }
 

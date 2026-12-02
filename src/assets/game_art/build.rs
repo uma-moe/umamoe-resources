@@ -260,10 +260,11 @@ fn convertJob<'a>(job: &'a ArtJob, files: &[PathBuf], dir: &Path, index: usize) 
         .iter()
         .zip(outputFiles(job, dir, index))
         .map(|(output, (key, file))| {
-            let (size, art_size) = match output.fit {
-                Fit::Native => (None, None),
-                Fit::Resize(width, height) => (Some([width, height]), None),
-                Fit::Centre { size, art } => (Some([size.0, size.1]), Some([art.0, art.1])),
+            let (size, art_size, trim) = match output.fit {
+                Fit::Native => (None, None, false),
+                Fit::Trim => (None, None, true),
+                Fit::Resize(width, height) => (Some([width, height]), None, false),
+                Fit::Centre { size, art } => (Some([size.0, size.1]), Some([art.0, art.1]), false),
             };
             ConvertOutput {
                 object: &output.object,
@@ -272,6 +273,7 @@ fn convertJob<'a>(job: &'a ArtJob, files: &[PathBuf], dir: &Path, index: usize) 
                 format: outputFormat(&key),
                 size,
                 art_size,
+                trim,
             }
         })
         .collect();
@@ -727,6 +729,38 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn trimmedOutputsPassTrimToTheConverterAndUntrimmedOmitIt() {
+        let entry = ManifestEntry::new("single/banner/bnr_005", 1, 1, 1);
+        let job = ArtJob {
+            source: &GLOBAL_CDN,
+            name: entry.name.clone(),
+            entry,
+            dependencies: Vec::new(),
+            lookups: Vec::new(),
+            links: BTreeMap::new(),
+            model: None,
+            outputs: vec![
+                PlannedOutput {
+                    key: "art/scenarios/5/logo.webp".to_string(),
+                    object: "bnr_005".to_string(),
+                    fit: Fit::Trim,
+                },
+                PlannedOutput {
+                    key: "art/ui/weather/sunny.webp".to_string(),
+                    object: "utx_ico_weather_00".to_string(),
+                    fit: Fit::Native,
+                },
+            ],
+        };
+        let files = [PathBuf::from("bundle")];
+
+        let request = serde_json::to_value(convertJob(&job, &files, Path::new("work"), 0)).unwrap();
+
+        assert_eq!(request["outputs"][0]["trim"], json!(true));
+        assert!(request["outputs"][1].get("trim").is_none());
     }
 
     #[test]

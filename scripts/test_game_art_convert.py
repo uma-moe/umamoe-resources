@@ -86,6 +86,26 @@ class FlashSpriteTests(unittest.TestCase):
             convert.pick_image({}, {"door": door, "mask": mask}, "missing")
 
 
+class TrimImageTests(unittest.TestCase):
+    def test_trim_crops_transparent_borders_even_with_nonzero_rgb(self):
+        image = Image.new("RGBA", (10, 8), (255, 255, 255, 0))
+        image.putpixel((2, 3), (10, 20, 30, 255))
+        image.putpixel((6, 5), (40, 50, 60, 128))
+
+        trimmed = convert.fit_image(image, None, None, trim=True)
+
+        self.assertEqual(trimmed.size, (5, 3))
+        self.assertEqual(trimmed.getpixel((0, 0)), (10, 20, 30, 255))
+        self.assertEqual(trimmed.getpixel((4, 2)), (40, 50, 60, 128))
+
+    def test_trim_keeps_fully_transparent_images_unchanged(self):
+        image = Image.new("RGBA", (6, 4), (0, 0, 0, 0))
+
+        trimmed = convert.fit_image(image, None, None, trim=True)
+
+        self.assertEqual(trimmed.size, (6, 4))
+
+
 class ShaderReportTests(unittest.TestCase):
     def test_a_model_reports_each_shader_its_materials_name_once(self):
         def material(file: str | None) -> dict:
