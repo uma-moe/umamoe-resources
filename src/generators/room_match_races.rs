@@ -43,6 +43,8 @@ pub struct ChampionsRace {
 #[derive(Debug, Clone, Serialize)]
 pub struct ChampionsMeeting {
     pub champions_id: i64,
+    /// The meeting's position in the schedule, 1 for the oldest: how "CM23" names it.
+    pub ordinal: i64,
     /// Signup opens.
     pub start_at: Option<DateTime<Utc>>,
     /// The last second before the reset that ends it, as the masters give it.
@@ -196,8 +198,22 @@ fn generate_set(
                 skill_fields,
             })
             .collect(),
-        champions_meetings: meetings.into_values().collect(),
+        champions_meetings: milestone_ordered(meetings.into_values().collect()),
     })
+}
+
+fn milestone_ordered(mut meetings: Vec<ChampionsMeeting>) -> Vec<ChampionsMeeting> {
+    meetings.sort_by_key(|meeting| {
+        (
+            meeting.start_at.is_none(),
+            meeting.start_at,
+            meeting.champions_id,
+        )
+    });
+    for (index, meeting) in meetings.iter_mut().enumerate() {
+        meeting.ordinal = i64::try_from(index).unwrap_or(0) + 1;
+    }
+    meetings
 }
 
 /// Every Champions Meeting a master holds, by id, dated by its own schedule as `dates`. A meeting
@@ -247,6 +263,7 @@ fn champions_meetings(
                 let schedule = schedules.get(&champions_id).copied();
                 entry.insert(ChampionsMeeting {
                     champions_id,
+                    ordinal: 0,
                     start_at: schedule.map(|(start, _)| start),
                     end_at: schedule.map(|(_, end)| end),
                     dates: schedule.map(|_| dates),
@@ -676,6 +693,7 @@ mod tests {
             json["champions_meetings"][1],
             json!({
                 "champions_id": 17,
+                "ordinal": 2,
                 "start_at": "2026-08-05T22:00:00Z",
                 "end_at": "2026-08-14T21:59:59Z",
                 "dates": "timeline",
