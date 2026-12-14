@@ -297,7 +297,22 @@ async fn getSimulatorMaster(
     let manifest = read_version_manifest(&state.data_dir, &version).map_err(internal_error)?;
     let path =
         resource_storage::masterPath(&state.data_dir, &version, &manifest.master.sha256, true);
-    let bytes = fs::read(path).await.map_err(internal_error)?;
+    master_response(&path, &manifest.master.sha256, true).await
+}
+
+/// The gzipped master at `path` as a SQLite download, tagged with its hash.
+async fn master_response(
+    path: &FsPath,
+    sha256: &str,
+    immutable: bool,
+) -> Result<Response, ApiError> {
+    let bytes = fs::read(path).await.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            ApiError::new(StatusCode::NOT_FOUND, "master not stored for this version")
+        } else {
+            internal_error(error)
+        }
+    })?;
     let headers = [
         (
             CONTENT_TYPE,
@@ -306,12 +321,9 @@ async fn getSimulatorMaster(
         (CONTENT_ENCODING, HeaderValue::from_static("gzip")),
         (
             CACHE_CONTROL,
-            HeaderValue::from_static(resource_cache_control(false, true)),
+            HeaderValue::from_static(resource_cache_control(false, immutable)),
         ),
-        (
-            ETAG,
-            header_value(format!("\"sha256-{}\"", manifest.master.sha256))?,
-        ),
+        (ETAG, header_value(format!("\"sha256-{sha256}\""))?),
     ];
     Ok((headers, bytes).into_response())
 }
@@ -500,6 +512,9 @@ async fn get_current_jp_resource(
 ) -> Result<Response, ApiError> {
     let jp_dir = jp_data_dir(&state.data_dir);
     let manifest = read_manifest(&jp_dir).map_err(internal_error)?;
+    if file_name == JP_MASTER_FILE {
+        return jp_master_response(&state.data_dir, &manifest, false).await;
+    }
     resource_response(
         &state.data_dir,
         &jp_dir,
@@ -524,6 +539,9 @@ async fn get_versioned_jp_resource(
     } else {
         read_version_manifest(&jp_dir, &version).map_err(internal_error)?
     };
+    if file_name == JP_MASTER_FILE {
+        return jp_master_response(&state.data_dir, &manifest, true).await;
+    }
     resource_response(
         &state.data_dir,
         &jp_dir,
@@ -535,6 +553,19 @@ async fn get_versioned_jp_resource(
         true,
     )
     .await
+}
+
+const JP_MASTER_FILE: &str = "master.mdb.gz";
+
+/// The JP master a JP set was generated from. Only `masters/` holds it: sets generated before
+/// it was stored get a 404.
+async fn jp_master_response(
+    data_dir: &FsPath,
+    manifest: &ResourceManifest,
+    immutable: bool,
+) -> Result<Response, ApiError> {
+    let path = resource_storage::masterFile(data_dir, &manifest.master.sha256, true);
+    master_response(&path, &manifest.master.sha256, immutable).await
 }
 
 async fn get_planner_manifest(State(state): State<AppState>) -> Result<Response, ApiError> {
@@ -1010,6 +1041,28 @@ mod tests {
                 b"global",
                 "{global_path}"
             );
+        }
+
+        // The JP master is served from `masters/` once stored, and is a 404 before.
+        let response = get("/resources/jp/current/master.mdb.gz").await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let master = crate::resource_storage::masterFile(&root, &"a".repeat(64), true);
+        std::fs::create_dir_all(master.parent().unwrap()).unwrap();
+        std::fs::write(&master, b"jp-mdb").unwrap();
+        for (path, cache_control) in [
+            (
+                "/resources/jp/current/master.mdb.gz",
+                "public, max-age=60, s-maxage=300, stale-while-revalidate=86400",
+            ),
+            (
+                "/resources/jp/v1/master.mdb.gz",
+                "public, max-age=31536000, immutable",
+            ),
+        ] {
+            let response = get(path).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()[super::CACHE_CONTROL], cache_control);
+            assert_eq!(response.bytes().await.unwrap().as_ref(), b"jp-mdb");
         }
 
         task.abort();

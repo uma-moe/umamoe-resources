@@ -45,7 +45,10 @@ fn current_paths(manifest: &ResourceManifest) -> Vec<String> {
         .base_path
         .starts_with(&format!("{JP_RESOURCE_PATH}/"));
     if is_jp {
-        let mut paths = vec![format!("{JP_RESOURCE_PATH}/manifest.json")];
+        let mut paths = vec![
+            format!("{JP_RESOURCE_PATH}/manifest.json"),
+            format!("{JP_RESOURCE_PATH}/current/master.mdb.gz"),
+        ];
         paths.extend(
             manifest
                 .artifacts
@@ -178,6 +181,7 @@ mod tests {
             current_paths(&manifest("/resources/jp")),
             [
                 "/resources/jp/manifest.json",
+                "/resources/jp/current/master.mdb.gz",
                 "/resources/jp/current/skills.json.gz",
             ]
         );

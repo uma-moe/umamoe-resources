@@ -472,6 +472,16 @@ pub fn generate_jp_resources(
         })?;
     let outputs = generators::generate_jp(&jp, &global, &marker)?;
 
+    // Served at `<base_path>/master.mdb.gz`, for consumers that need more than the resources.
+    let compressed_master = resource_storage::masterFile(out_dir, &master_sha256, true);
+    if !compressed_master.exists() {
+        if let Some(parent) = compressed_master.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        writeAtomic(&compressed_master, &gzip(&master_bytes)?)?;
+    }
+
     let jp_dir = jp_data_dir(out_dir);
     let version_dir = jp_dir.join(&version);
     fs::create_dir_all(&version_dir)
@@ -492,7 +502,7 @@ pub fn generate_jp_resources(
         master: MasterInfo {
             marker,
             sha256: master_sha256,
-            path: None,
+            path: Some(format!("{JP_RESOURCE_PATH}/{version}/master.mdb.gz")),
             bytes: Some(master_bytes.len() as u64),
         },
         preliminary_master: None,
