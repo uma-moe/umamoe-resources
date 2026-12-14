@@ -470,7 +470,7 @@ pub fn generate_jp_resources(
                 global_master_path.display()
             )
         })?;
-    let outputs = generators::generate_jp(&jp, &global)?;
+    let outputs = generators::generate_jp(&jp, &global, &marker)?;
 
     let jp_dir = jp_data_dir(out_dir);
     let version_dir = jp_dir.join(&version);
@@ -781,6 +781,7 @@ mod tests {
             .map(|artifact| artifact.name.as_str())
             .collect();
         assert!(names.contains(&"character.json") && names.contains(&"skills.json"));
+        assert!(names.contains(&"simulator_skills.json"));
         // Built around Global's schedule; a JP set has neither.
         assert!(!names.contains(&"banner_timeline.json"));
         assert!(!names.iter().any(|name| name.starts_with("planner_")));

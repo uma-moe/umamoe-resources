@@ -145,9 +145,15 @@ pub fn generate_all(
 }
 
 /// The JP set: what the JP master alone describes, under the names the Global set uses, so a
-/// page can read either set. Text is Japanese, apart from the `_en` names. The timeline, planner and simulator resources are
-/// built around Global's release schedule and bundled Global data, and have no JP counterpart.
-pub fn generate_jp(jp: &Connection, global: &Connection) -> Result<Vec<ResourceOutput>> {
+/// page can read either set. Text is Japanese, apart from the `_en` names. Skill mechanics come
+/// from the JP master as well; `master_version` is the JP master's version marker. The timeline,
+/// planner and course resources are built around Global's release schedule and bundled Global
+/// data, and have no JP counterpart.
+pub fn generate_jp(
+    jp: &Connection,
+    global: &Connection,
+    master_version: &str,
+) -> Result<Vec<ResourceOutput>> {
     let characters = common::CardReleases::jp_master(global, common::CardTable::Characters)?;
     let supports = common::CardReleases::jp_master(global, common::CardTable::Supports)?;
     let names = crate::jp_names::NameBook::load(global, Some(jp))?;
@@ -157,6 +163,10 @@ pub fn generate_jp(jp: &Connection, global: &Connection) -> Result<Vec<ResourceO
         output("race_program.json", race_program::generate(jp)?)?,
         output("race_to_saddle_mapping.json", race_to_saddle::generate(jp)?)?,
         output("room_match_races.json", room_match_races::generate_jp(jp)?)?,
+        output(
+            "simulator_skills.json",
+            simulator_skills::generate(jp, master_version)?,
+        )?,
         output(
             "character_banners.json",
             banners::generate_character_banners(jp)?,
