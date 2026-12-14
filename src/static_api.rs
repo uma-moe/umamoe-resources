@@ -1,5 +1,7 @@
 use crate::master_history::{self, sqliteValueToJson};
-use crate::pipeline::{jp_data_dir, read_manifest, read_version_manifest, ResourceManifest};
+use crate::pipeline::{
+    jp_data_dir, read_manifest, read_version_manifest, ResourceManifest, JP_MASTER_FILE,
+};
 use crate::resource_storage;
 use anyhow::{Context, Result};
 use axum::extract::{Path, Query, State};
@@ -555,8 +557,6 @@ async fn get_versioned_jp_resource(
     .await
 }
 
-const JP_MASTER_FILE: &str = "master.mdb.gz";
-
 /// The JP master a JP set was generated from. Only `masters/` holds it: sets generated before
 /// it was stored get a 404.
 async fn jp_master_response(
@@ -564,6 +564,12 @@ async fn jp_master_response(
     manifest: &ResourceManifest,
     immutable: bool,
 ) -> Result<Response, ApiError> {
+    if !resource_storage::isSha256(&manifest.master.sha256) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "master not stored for this version",
+        ));
+    }
     let path = resource_storage::masterFile(data_dir, &manifest.master.sha256, true);
     master_response(&path, &manifest.master.sha256, immutable).await
 }
@@ -1061,7 +1067,14 @@ mod tests {
         ] {
             let response = get(path).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{path}");
-            assert_eq!(response.headers()[super::CACHE_CONTROL], cache_control);
+            let headers = response.headers();
+            assert_eq!(headers[super::CACHE_CONTROL], cache_control);
+            assert_eq!(headers[super::CONTENT_TYPE], "application/vnd.sqlite3");
+            assert_eq!(headers[super::CONTENT_ENCODING], "gzip");
+            assert_eq!(
+                headers[super::ETAG],
+                format!("\"sha256-{}\"", "a".repeat(64)).as_str()
+            );
             assert_eq!(response.bytes().await.unwrap().as_ref(), b"jp-mdb");
         }
 

@@ -128,8 +128,9 @@ container port `3000`. Allow the simulator host (`192.168.100.1`) through the
 Docker firewall path to the private resource ports. No Nginx route or service
 authentication key is needed for the subnet connection.
 
-`master.path` in the manifest points to
-`/resources/simulator/{version}/master.mdb.gz`, served on both listeners with a
+`master.path` in the Global manifest points to
+`/resources/simulator/{version}/master.mdb.gz` (the JP manifest's to
+`/resources/jp/{version}/master.mdb.gz`, see below), served on both listeners with a
 one-year immutable cache. The simulator and the frontend's Master Data browser load
 it. `master.bytes` and `master.sha256` describe the uncompressed SQLite
 database. Generation exports all resources from these exact database bytes and

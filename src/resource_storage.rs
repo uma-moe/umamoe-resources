@@ -25,7 +25,7 @@ pub fn blobFile(data_dir: &Path, sha256: &str) -> PathBuf {
     data_dir.join(BLOB_FOLDER).join(format!("{sha256}.json.gz"))
 }
 
-/// Where a Global master snapshot with this hash is stored, gzipped or not.
+/// Where a master snapshot with this hash is stored, gzipped or not. Global and JP share it.
 pub fn masterFile(data_dir: &Path, sha256: &str, compressed: bool) -> PathBuf {
     let extension = if compressed { "mdb.gz" } else { "mdb" };
     data_dir
@@ -247,7 +247,7 @@ fn isOldEnough(entry: &fs::DirEntry, now: SystemTime) -> bool {
 }
 
 /// File names are built from manifest hashes, so anything else never becomes a path.
-fn isSha256(value: &str) -> bool {
+pub fn isSha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
