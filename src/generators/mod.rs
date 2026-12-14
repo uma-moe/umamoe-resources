@@ -10,6 +10,7 @@ pub mod common;
 pub mod factors;
 pub mod jp_events;
 pub mod planner;
+pub mod profile;
 pub mod race_program;
 pub mod race_to_saddle;
 pub mod room_match_races;
@@ -21,6 +22,7 @@ pub mod support_cards_db;
 pub mod supports;
 pub mod timeline;
 pub mod timeline_images;
+pub mod training;
 
 #[derive(Debug)]
 pub struct ResourceOutput {
@@ -80,6 +82,12 @@ pub fn generate_all(
     let simulator_courses = simulator_courses::generate(connection, master_version)?;
 
     let mut public = vec![
+        output("profile_catalog.json", profile::catalog(connection)?)?,
+        output("missions.json", profile::missions(connection)?)?,
+        output(
+            "training_catalog.json",
+            training::catalog(connection, jp_names)?,
+        )?,
         output("factors.json", factors::generate(connection)?)?,
         output("race_program.json", race_program::generate(connection)?)?,
         output(

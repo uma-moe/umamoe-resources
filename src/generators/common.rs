@@ -1,11 +1,20 @@
 use crate::store::{self, StoreFile};
 use anyhow::{Context, Result};
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const CHARACTER_NAME_CATEGORY: i64 = 6;
+
+pub(super) fn parse_master_utc_date(value: &str) -> Result<DateTime<Utc>> {
+    for pattern in ["%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M"] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(value, pattern) {
+            return Ok(Utc.from_utc_datetime(&naive));
+        }
+    }
+    anyhow::bail!("failed to parse master.mdb date {value}")
+}
 
 pub fn load_character_name_map(connection: &Connection) -> Result<BTreeMap<i64, String>> {
     let mut name_map = BTreeMap::new();

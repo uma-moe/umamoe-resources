@@ -1,5 +1,5 @@
 use crate::generators::banners::{CharacterBanner, PaidBanner, SupportBanner};
-use crate::generators::common;
+use crate::generators::common::{self, parse_master_utc_date};
 use crate::generators::jp_events::{
     AdditionalGachaBanner, AdditionalGachaKind, CampaignTimelineMetadata,
     LegendRaceTimelineMetadata, NewsTimelineEvent, NewsTimelineKind,
@@ -6380,15 +6380,6 @@ fn mission_signature_fingerprint(signatures: &BTreeMap<[i64; 9], usize>) -> Stri
         }
     }
     hex::encode(hasher.finalize())
-}
-
-fn parse_master_utc_date(value: &str) -> Result<DateTime<Utc>> {
-    for pattern in ["%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M"] {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(value, pattern) {
-            return Ok(Utc.from_utc_datetime(&naive));
-        }
-    }
-    anyhow::bail!("failed to parse master.mdb date {value}")
 }
 
 fn parse_timeline_date(value: &str) -> Result<DateTime<Utc>> {
