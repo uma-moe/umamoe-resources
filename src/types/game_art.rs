@@ -296,6 +296,35 @@ pub(super) const ART_FAMILIES: &[ArtFamily] = &[
             (128, 64),
         )],
     },
+    // Grand Masters supplies its finals in the scenario folder, outside the race thumbnails.
+    ArtFamily {
+        source: "single/scenariovenus/tex_singlevenus_logo_000_{final}_00",
+        outputs: &[ArtOutput::resized("art/races/banners/{final}.webp", (128, 64))],
+    },
+    ArtFamily {
+        source: "outgame/trophy/trophy_race_{race}",
+        outputs: &[ArtOutput::resized("art/races/trophies/{race}.webp", (128, 128))],
+    },
+    ArtFamily {
+        source: "outgame/trophy/trophy_course_race_{track}",
+        outputs: &[ArtOutput::resized("art/races/trophies/tracks/{track}.webp", (128, 128))],
+    },
+    ArtFamily {
+        source: "outgame/honor/honor_{title}",
+        outputs: &[ArtOutput::native("art/ui/titles/{title}.webp")],
+    },
+    ArtFamily {
+        source: "outgame/honor/honor_700000_chara{chara}",
+        outputs: &[ArtOutput::native("art/ui/titles/heroes/{chara}.webp")],
+    },
+    ArtFamily {
+        source: "outgame/honor/honor_700000_star0000",
+        outputs: &[ArtOutput::native("art/ui/titles/heroes/base.webp")],
+    },
+    ArtFamily {
+        source: "outgame/piece/piece_icon_{card}",
+        outputs: &[ArtOutput::resized("art/items/pieces/{card}.webp", (128, 128))],
+    },
     ArtFamily {
         source: "uianimation/flash/singlemode/rank/utx_txt_rank_{rank}",
         outputs: &[ArtOutput::resized("art/ui/ranks/{rank}.webp", (154, 154))],

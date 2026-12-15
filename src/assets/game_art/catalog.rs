@@ -672,6 +672,46 @@ mod tests {
     }
 
     #[test]
+    fn awardsAndStarPiecesResolveToSeparateArtwork() {
+        let catalog = Catalog::fromOutfits(&[]);
+
+        for (source, key) in [
+            ("outgame/honor/honor_100101", "art/ui/titles/100101.webp"),
+            (
+                "outgame/honor/honor_700000_chara1001",
+                "art/ui/titles/heroes/1001.webp",
+            ),
+            (
+                "outgame/honor/honor_700000_star0000",
+                "art/ui/titles/heroes/base.webp",
+            ),
+            (
+                "outgame/piece/piece_icon_100101",
+                "art/items/pieces/100101.webp",
+            ),
+            (
+                "outgame/trophy/trophy_race_1001",
+                "art/races/trophies/1001.webp",
+            ),
+            (
+                "outgame/trophy/trophy_course_race_10005",
+                "art/races/trophies/tracks/10005.webp",
+            ),
+            (
+                "single/scenariovenus/tex_singlevenus_logo_000_9041_00",
+                "art/races/banners/9041.webp",
+            ),
+        ] {
+            assert_eq!(keys(&catalog, source), Some(vec![key.to_string()]));
+        }
+
+        assert_eq!(
+            keys(&catalog, "outgame/piece/piece_icon_100101_no_frame"),
+            None
+        );
+    }
+
+    #[test]
     fn characterIconsKeepTheirShapeOnTheServedCanvas() {
         let catalog = Catalog::fromOutfits(&[]);
 
