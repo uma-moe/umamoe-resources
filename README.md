@@ -106,6 +106,9 @@ Useful routes:
 - `/resources/{version}/banner_timeline.json.gz` - one-year immutable CDN cache
 - `/resources/{version}/jp_news_events.json.gz` - one-year immutable JP news/gacha archive
 - `/resources/{version}/affinity.json.gz` - one-year immutable CDN cache
+- `profile_catalog.json.gz` in the Global manifest provides titles, trophies, Champions Meeting courses and routine daily IDs.
+- `missions.json.gz` includes dated event missions and excludes regular and club dailies. Start and end are UTC milliseconds, with an exclusive end. Reward art paths resolve from the Global tree. Star Pieces use the trainee portrait and outfits use the character icon.
+- `training_catalog.json.gz` provides default Global goals, condition names and support placement data. JP card data is null when that master is unavailable.
 - `/resources/{version}/character_names.json.gz` - one-year immutable CDN cache
 - `/resources/{version}/character.json.gz` - one-year immutable CDN cache
 - `/resources/{version}/supports.json.gz` - one-year immutable CDN cache

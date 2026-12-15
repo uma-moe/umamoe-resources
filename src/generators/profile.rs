@@ -1,0 +1,220 @@
+#![allow(non_snake_case)]
+use super::common::parse_master_utc_date;
+use anyhow::{ensure, Context, Result};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+pub fn versionHash() -> String {
+    hex::encode(Sha256::digest(include_bytes!("profile.rs")))
+}
+
+pub fn catalog(db: &Connection) -> Result<Value> {
+    let titles = rows(
+        db,
+        r#"
+        SELECT t."index", t.text, requirement.text, h.rank
+        FROM text_data t
+        LEFT JOIN text_data requirement ON requirement.category = 66 AND requirement."index" = t."index"
+        LEFT JOIN honor_data h ON h.id = t."index"
+        WHERE t.category = 65 ORDER BY t."index"
+    "#,
+        |row| {
+            Ok(json!({
+                "id": row.get::<_, u32>(0)?,
+                "name": row.get::<_, String>(1)?,
+                "goal": row.get::<_, Option<String>>(2)?,
+                "rank": row.get::<_, Option<u32>>(3)?
+            }))
+        },
+    )?;
+
+    let trophies = rows(
+        db,
+        r#"
+        SELECT t.trophy_id, name.text, venue.text, c.distance, c.ground, r.grade / 100, r.thumbnail_id
+        FROM race_trophy t
+        JOIN race_instance i ON i.id = t.race_instance_id
+        JOIN race r ON r.id = i.race_id
+        JOIN race_course_set c ON c.id = r.course_set
+        JOIN text_data name ON name.category = 28 AND name."index" = i.id
+        LEFT JOIN text_data venue ON venue.category = 35 AND venue."index" = c.race_track_id
+        WHERE t.id = (SELECT MIN(other.id) FROM race_trophy other WHERE other.trophy_id = t.trophy_id)
+        ORDER BY t.trophy_id
+    "#,
+        |row| {
+            let mut trophy = course(row)?;
+            trophy["grade"] = row.get::<_, u32>(5)?.into();
+            trophy["banner"] = row.get::<_, u32>(6)?.into();
+            Ok(trophy)
+        },
+    )?;
+
+    let meetings = rows(
+        db,
+        r#"
+        SELECT name."index", name.text, venue.text, c.distance, c.ground
+        FROM text_data name
+        LEFT JOIN champions_race_condition cond ON cond.champions_id = name."index" AND cond.round_id = 0
+        LEFT JOIN race_instance i ON i.id = cond.race_instance_id
+        LEFT JOIN race r ON r.id = i.race_id
+        LEFT JOIN race_course_set c ON c.id = r.course_set
+        LEFT JOIN text_data venue ON venue.category = 35 AND venue."index" = c.race_track_id
+        WHERE name.category = 206 ORDER BY name."index"
+    "#,
+        course,
+    )?;
+
+    let mut daily =
+        db.prepare("SELECT id FROM mission_data WHERE mission_type IN (1, 13) ORDER BY id")?;
+    let routine = daily
+        .query_map([], |row| row.get::<_, u32>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(
+        json!({ "titles": titles, "trophies": trophies, "meetings": meetings, "routineDailies": routine }),
+    )
+}
+
+fn rows(
+    db: &Connection,
+    sql: &str,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
+) -> Result<Vec<Value>> {
+    let mut query = db.prepare(sql)?;
+    let records = query.query_map([], map)?.collect::<rusqlite::Result<_>>()?;
+    Ok(records)
+}
+
+fn course(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": row.get::<_, u32>(0)?,
+        "name": row.get::<_, String>(1)?,
+        "venue": row.get::<_, Option<String>>(2)?,
+        "distance": row.get::<_, Option<u32>>(3)?,
+        "ground": row.get::<_, Option<u32>>(4)?
+    }))
+}
+
+pub fn missions(db: &Connection) -> Result<Vec<Value>> {
+    // Recurring club and daily tasks have their own types. Event dailies keep their dated IDs.
+    let mut query = db.prepare(r#"
+        SELECT m.id, m.mission_type, m.condition_num, label.text, m.start_date, m.end_date,
+               m.item_category, m.item_id, m.item_num, reward.text, outfit.chara_id, item.id
+        FROM mission_data m
+        LEFT JOIN text_data label ON label.category = 67 AND label."index" = m.id
+        LEFT JOIN text_data reward ON reward."index" = m.item_id AND reward.category =
+            CASE m.item_category WHEN 51 THEN 75 WHEN 55 THEN 65 WHEN 70 THEN 14 WHEN 102 THEN 113 ELSE 23 END
+        LEFT JOIN dress_data outfit ON m.item_category = 70 AND outfit.id = m.item_id
+        LEFT JOIN item_data item ON item.id = m.item_id AND item.item_category = m.item_category
+        WHERE m.mission_type NOT IN (1, 13)
+        ORDER BY m.id
+    "#)?;
+
+    let mut rows = query.query([])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, u32>(0)?;
+        let name = row
+            .get::<_, String>(3)
+            .with_context(|| format!("Missing name for mission {id}"))?;
+        let start = parse_master_utc_date(&row.get::<_, String>(4)?)?.timestamp_millis();
+        // Master data stores the last playable second, the client uses an exclusive end.
+        let end = parse_master_utc_date(&row.get::<_, String>(5)?)?.timestamp_millis() + 1000;
+        ensure!(start < end, "Invalid dates for mission {id}");
+
+        let category = row.get::<_, u32>(6)?;
+        let reward = row.get::<_, u32>(7)?;
+        let art = match category {
+            51 => Some(format!("/art/support-cards/{reward}/half.webp")),
+            55 => Some("/art/items/55001.webp".to_owned()),
+            70 => row
+                .get::<_, Option<u32>>(10)?
+                .map(|chara| format!("/art/characters/{chara}/icon.webp")),
+            102 => Some(format!("/art/umas/{reward}/portrait.webp")),
+            _ => row
+                .get::<_, Option<u32>>(11)?
+                .map(|item| format!("/art/items/{item:05}.webp")),
+        };
+
+        result.push(json!({
+            "id": id, "type": row.get::<_, u32>(1)?, "goal": row.get::<_, u32>(2)?,
+            "name": name, "start": start, "end": end,
+            "reward": {
+                "category": category, "id": reward, "quantity": row.get::<_, u32>(8)?,
+                "name": row.get::<_, Option<String>>(9)?, "art": art
+            }
+        }));
+    }
+
+    ensure!(!result.is_empty(), "Empty Global mission catalog");
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn missionData() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("
+            CREATE TABLE mission_data(id INTEGER, mission_type INTEGER, condition_num INTEGER,
+                start_date TEXT, end_date TEXT, item_category INTEGER, item_id INTEGER, item_num INTEGER);
+            CREATE TABLE text_data(category INTEGER, [index] INTEGER, text TEXT);
+            CREATE TABLE item_data(id INTEGER, item_category INTEGER);
+            CREATE TABLE dress_data(id INTEGER, chara_id INTEGER);
+            INSERT INTO mission_data VALUES
+                (1, 1, 1, '', '', 90, 43, 1),
+                (2, 13, 1, '', '', 90, 43, 1),
+                (3, 5, 1, '2025/07/06 22:00:00', '2025/7/7 14:59:59', 102, 101401, 2),
+                (4, 3, 2, '2017/7/1 1:00:00', '2050/01/01 4:59:59', 90, 43, 30);
+            INSERT INTO text_data VALUES
+                (67, 3, 'Daily: Complete a Career playthrough'),
+                (67, 4, 'Complete 2 Career playthroughs'),
+                (23, 43, 'Carats'),
+                (4, 101401, 'Trainee name'),
+                (113, 101401, 'El Condor Pasa Star Piece');
+            INSERT INTO item_data VALUES (43, 90);
+        ")?;
+        Ok(db)
+    }
+
+    #[test]
+    fn eventDailiesUseTheFullUtcWindowAndRoutineTasksAreExcluded() -> Result<()> {
+        let data = missions(&missionData()?)?;
+        assert_eq!(data.len(), 2);
+        assert_eq!(data[0]["id"], 3);
+        assert_eq!(data[0]["start"], 1751839200000_i64);
+        assert_eq!(data[0]["end"], 1751900400000_i64);
+        Ok(())
+    }
+
+    #[test]
+    fn rewardsUseTheCorrectTextCategoryAndArtFamily() -> Result<()> {
+        let db = missionData()?;
+        let data = missions(&db)?;
+        assert_eq!(data[0]["reward"]["name"], "El Condor Pasa Star Piece");
+        assert_eq!(data[0]["reward"]["art"], "/art/umas/101401/portrait.webp");
+        assert_eq!(data[1]["reward"]["art"], "/art/items/00043.webp");
+        assert_eq!(data[1]["reward"]["quantity"], 30);
+
+        db.execute(
+            "UPDATE mission_data SET item_category=51, item_id=30062 WHERE id=4",
+            [],
+        )?;
+        let card = missions(&db)?;
+        assert_eq!(
+            card[1]["reward"]["art"],
+            "/art/support-cards/30062/half.webp"
+        );
+
+        db.execute(
+            "UPDATE mission_data SET item_category=70, item_id=901001 WHERE id=4",
+            [],
+        )?;
+        db.execute("INSERT INTO dress_data VALUES(901001,1001)", [])?;
+        let outfit = missions(&db)?;
+        assert_eq!(outfit[1]["reward"]["art"], "/art/characters/1001/icon.webp");
+        Ok(())
+    }
+}
