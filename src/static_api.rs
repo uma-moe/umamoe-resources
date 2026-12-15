@@ -276,16 +276,11 @@ async fn manifest_response(
     Ok((headers, manifest_bytes).into_response())
 }
 
-/// Serves the exact database each export was generated from, for the simulator and the
-/// frontend's Master Data browser. Versioned paths never change, so CDNs may keep them.
-#[allow(non_snake_case)]
-async fn getSimulatorMaster(
-    State(state): State<AppState>,
-    Path(version): Path<String>,
-) -> Result<Response, ApiError> {
+/// Rejects path segments that could escape a versioned set folder or read its mutable manifest.
+fn validate_resource_version(version: &str) -> Result<(), ApiError> {
     if version.is_empty()
         || version.len() > 240
-        || matches!(version.as_str(), "." | "..")
+        || matches!(version, "." | "..")
         || !version
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -295,6 +290,17 @@ async fn getSimulatorMaster(
             "invalid resource version",
         ));
     }
+    Ok(())
+}
+
+/// Serves the exact database each export was generated from, for the simulator and the
+/// frontend's Master Data browser. Versioned paths never change, so CDNs may keep them.
+#[allow(non_snake_case)]
+async fn getSimulatorMaster(
+    State(state): State<AppState>,
+    Path(version): Path<String>,
+) -> Result<Response, ApiError> {
+    validate_resource_version(&version)?;
 
     let manifest = read_version_manifest(&state.data_dir, &version).map_err(internal_error)?;
     let path =
@@ -337,18 +343,7 @@ async fn getPreliminaryVersionMaster(
     State(state): State<AppState>,
     Path(version): Path<String>,
 ) -> Result<Response, ApiError> {
-    if version.is_empty()
-        || version.len() > 240
-        || matches!(version.as_str(), "." | "..")
-        || !version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid resource version",
-        ));
-    }
+    validate_resource_version(&version)?;
 
     let manifest = read_version_manifest(&state.data_dir, &version).map_err(internal_error)?;
     let preliminary = manifest.preliminary_master.ok_or_else(|| {
@@ -387,20 +382,7 @@ async fn serveMasterSnapshot(
     immutable: bool,
 ) -> Result<Response, ApiError> {
     let path = resource_storage::masterPath(data_dir, version, sha256, true);
-    let bytes = fs::read(path).await.map_err(internal_error)?;
-    let headers = [
-        (
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/vnd.sqlite3"),
-        ),
-        (CONTENT_ENCODING, HeaderValue::from_static("gzip")),
-        (
-            CACHE_CONTROL,
-            HeaderValue::from_static(resource_cache_control(false, immutable)),
-        ),
-        (ETAG, header_value(format!("\"sha256-{sha256}\""))?),
-    ];
-    Ok((headers, bytes).into_response())
+    master_response(&path, sha256, immutable).await
 }
 
 /// Tracks every unreleased Global CDN resource version observed ahead of live, oldest first.
@@ -534,6 +516,7 @@ async fn get_versioned_jp_resource(
     State(state): State<AppState>,
     Path((version, file_name)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
+    validate_resource_version(&version)?;
     let jp_dir = jp_data_dir(&state.data_dir);
     let current_manifest = read_manifest(&jp_dir).map_err(internal_error)?;
     let manifest = if version == current_manifest.version {
@@ -683,6 +666,7 @@ async fn get_versioned_resource(
     State(state): State<AppState>,
     Path((version, file_name)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
+    validate_resource_version(&version)?;
     let current_manifest = read_manifest(&state.data_dir).map_err(internal_error)?;
     let manifest = if version == current_manifest.version {
         current_manifest
@@ -706,6 +690,7 @@ async fn get_versioned_planner_resource(
     State(state): State<AppState>,
     Path((version, file_name)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
+    validate_resource_version(&version)?;
     let planner_dir = state.data_dir.join("planner");
     let current_manifest = read_manifest(&planner_dir).map_err(internal_error)?;
     let manifest = if version == current_manifest.version {
@@ -1076,6 +1061,34 @@ mod tests {
                 format!("\"sha256-{}\"", "a".repeat(64)).as_str()
             );
             assert_eq!(response.bytes().await.unwrap().as_ref(), b"jp-mdb");
+        }
+
+        // Dot segments sent over the wire cannot escape `jp/` to the Global manifest or serve
+        // mutable `current` as immutable. Raw HTTP avoids reqwest normalizing `%2e%2e` client-side.
+        let addr = origin.strip_prefix("http://").unwrap();
+        for bad_path in [
+            "/resources/jp/%2e%2e/master.mdb.gz",
+            "/resources/jp/%2e/master.mdb.gz",
+            "/resources/jp/%2e%2e/skills.json",
+        ] {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "GET {bad_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).await.unwrap();
+            assert!(
+                raw.starts_with("HTTP/1.1 400 "),
+                "{bad_path} -> {:?}",
+                raw.lines().next()
+            );
         }
 
         task.abort();
