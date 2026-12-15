@@ -9,6 +9,23 @@ pub fn versionHash() -> String {
     hex::encode(Sha256::digest(include_bytes!("profile.rs")))
 }
 
+fn titleArt(id: u32) -> String {
+    // Heroic Legend names are a separate layer indexed by character, including 0000 for the template.
+    if (700000..710000).contains(&id) {
+        return format!("/art/ui/titles/heroes/{:04}.webp", id - 700000);
+    }
+
+    format!("/art/ui/titles/{id}.webp")
+}
+
+fn trophyArt(id: u32, original: bool, track: u32) -> String {
+    if original {
+        return format!("/art/races/trophies/{id}.webp");
+    }
+
+    format!("/art/races/trophies/tracks/{track}.webp")
+}
+
 pub fn catalog(db: &Connection) -> Result<Value> {
     let titles = rows(
         db,
@@ -20,8 +37,10 @@ pub fn catalog(db: &Connection) -> Result<Value> {
         WHERE t.category = 65 ORDER BY t."index"
     "#,
         |row| {
+            let id = row.get::<_, u32>(0)?;
             Ok(json!({
-                "id": row.get::<_, u32>(0)?,
+                "id": id,
+                "art": titleArt(id),
                 "name": row.get::<_, String>(1)?,
                 "goal": row.get::<_, Option<String>>(2)?,
                 "rank": row.get::<_, Option<u32>>(3)?
@@ -32,7 +51,8 @@ pub fn catalog(db: &Connection) -> Result<Value> {
     let trophies = rows(
         db,
         r#"
-        SELECT t.trophy_id, name.text, venue.text, c.distance, c.ground, r.grade / 100, r.thumbnail_id
+        SELECT t.trophy_id, name.text, venue.text, c.distance, c.ground, r.grade / 100, r.thumbnail_id,
+               t.original_flag, c.race_track_id
         FROM race_trophy t
         JOIN race_instance i ON i.id = t.race_instance_id
         JOIN race r ON r.id = i.race_id
@@ -46,6 +66,7 @@ pub fn catalog(db: &Connection) -> Result<Value> {
             let mut trophy = course(row)?;
             trophy["grade"] = row.get::<_, u32>(5)?.into();
             trophy["banner"] = row.get::<_, u32>(6)?.into();
+            trophy["art"] = trophyArt(row.get(0)?, row.get(7)?, row.get(8)?).into();
             Ok(trophy)
         },
     )?;
@@ -137,12 +158,22 @@ pub fn missions(db: &Connection) -> Result<Vec<Value>> {
                 .map(|item| format!("/art/items/{item:05}.webp")),
         };
 
+        // Older sites validate the original art paths and still use them as fallbacks.
+        let icon = match category {
+            55 => Some(titleArt(reward)),
+            70 => row
+                .get::<_, Option<u32>>(10)?
+                .map(|chara| format!("/art/umas/{chara}-{reward}/dress.webp")),
+            102 => Some(format!("/art/items/pieces/{reward}.webp")),
+            _ => None,
+        };
+
         result.push(json!({
             "id": id, "type": row.get::<_, u32>(1)?, "goal": row.get::<_, u32>(2)?,
             "name": name, "start": start, "end": end,
             "reward": {
                 "category": category, "id": reward, "quantity": row.get::<_, u32>(8)?,
-                "name": row.get::<_, Option<String>>(9)?, "art": art
+                "name": row.get::<_, Option<String>>(9)?, "art": art, "icon": icon
             }
         }));
     }
@@ -190,6 +221,21 @@ mod tests {
     }
 
     #[test]
+    fn titlesAndTrophiesUseTheGameIdentifiers() {
+        assert_eq!(titleArt(100101), "/art/ui/titles/100101.webp");
+        assert_eq!(titleArt(700000), "/art/ui/titles/heroes/0000.webp");
+        assert_eq!(titleArt(701001), "/art/ui/titles/heroes/1001.webp");
+        assert_eq!(
+            trophyArt(1001, true, 10005),
+            "/art/races/trophies/1001.webp"
+        );
+        assert_eq!(
+            trophyArt(2001, false, 10008),
+            "/art/races/trophies/tracks/10008.webp"
+        );
+    }
+
+    #[test]
     fn rewardsUseTheCorrectTextCategoryAndArtFamily() -> Result<()> {
         let db = missionData()?;
         let data = missions(&db)?;
@@ -197,6 +243,16 @@ mod tests {
         assert_eq!(data[0]["reward"]["art"], "/art/umas/101401/portrait.webp");
         assert_eq!(data[1]["reward"]["art"], "/art/items/00043.webp");
         assert_eq!(data[1]["reward"]["quantity"], 30);
+        assert_eq!(data[0]["reward"]["icon"], "/art/items/pieces/101401.webp");
+        assert!(data[1]["reward"]["icon"].is_null());
+
+        db.execute(
+            "UPDATE mission_data SET item_category=55, item_id=100101 WHERE id=4",
+            [],
+        )?;
+        let title = missions(&db)?;
+        assert_eq!(title[1]["reward"]["icon"], "/art/ui/titles/100101.webp");
+        assert_eq!(title[1]["reward"]["art"], "/art/items/55001.webp");
 
         db.execute(
             "UPDATE mission_data SET item_category=51, item_id=30062 WHERE id=4",
@@ -215,6 +271,10 @@ mod tests {
         db.execute("INSERT INTO dress_data VALUES(901001,1001)", [])?;
         let outfit = missions(&db)?;
         assert_eq!(outfit[1]["reward"]["art"], "/art/characters/1001/icon.webp");
+        assert_eq!(
+            outfit[1]["reward"]["icon"],
+            "/art/umas/1001-901001/dress.webp"
+        );
         Ok(())
     }
 }
