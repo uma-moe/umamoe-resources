@@ -26,6 +26,13 @@ pub const JP_RESOURCE_PATH: &str = "/resources/jp";
 /// The folder of the data directory that holds the JP set.
 const JP_DATA_FOLDER: &str = "jp";
 
+/// The JP master's file name below the JP set's `current/` and `<version>/` paths.
+pub const JP_MASTER_FILE: &str = "master.mdb.gz";
+
+/// Bump when the JP set's contents change without any of its inputs changing, so sets already
+/// on disk are regenerated on the next deploy.
+const JP_SET_FORMAT: &str = "2";
+
 const PUBLIC_TIMELINE_GZIP_BUDGET: u64 = 300 * 1024;
 const PLANNER_MANIFEST_GZIP_BUDGET: usize = 10 * 1024;
 const PLANNER_INITIAL_GZIP_BUDGET: u64 = 150 * 1024;
@@ -470,7 +477,18 @@ pub fn generate_jp_resources(
                 global_master_path.display()
             )
         })?;
-    let outputs = generators::generate_jp(&jp, &global)?;
+    let outputs = generators::generate_jp(&jp, &global, &marker)?;
+
+    // Served at `<base_path>/master.mdb.gz`, for consumers that need more than the resources.
+    // The same `masters/` store as Global's, shared when both regions run the same master.
+    let compressed_master = resource_storage::masterFile(out_dir, &master_sha256, true);
+    if !compressed_master.exists() {
+        if let Some(parent) = compressed_master.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        writeAtomic(&compressed_master, &gzip(&master_bytes)?)?;
+    }
 
     let jp_dir = jp_data_dir(out_dir);
     let version_dir = jp_dir.join(&version);
@@ -492,7 +510,7 @@ pub fn generate_jp_resources(
         master: MasterInfo {
             marker,
             sha256: master_sha256,
-            path: None,
+            path: Some(format!("{JP_RESOURCE_PATH}/{version}/{JP_MASTER_FILE}")),
             bytes: Some(master_bytes.len() as u64),
         },
         preliminary_master: None,
@@ -542,6 +560,7 @@ fn jp_set_version(
         ("master".to_string(), master_sha256.to_string()),
         ("global".to_string(), global_sha256),
         ("names".to_string(), hex::encode(names.finalize())),
+        ("format".to_string(), JP_SET_FORMAT.to_string()),
     ]);
     Ok((versionName(marker, &inputs), inputs))
 }
@@ -781,6 +800,12 @@ mod tests {
             .map(|artifact| artifact.name.as_str())
             .collect();
         assert!(names.contains(&"character.json") && names.contains(&"skills.json"));
+        assert!(names.contains(&"simulator_skills.json"));
+        assert_eq!(
+            manifest.master.path.as_deref(),
+            Some(format!("/resources/jp/{}/master.mdb.gz", manifest.version).as_str())
+        );
+        assert!(crate::resource_storage::masterFile(&out, &manifest.master.sha256, true).is_file());
         // Built around Global's schedule; a JP set has neither.
         assert!(!names.contains(&"banner_timeline.json"));
         assert!(!names.iter().any(|name| name.starts_with("planner_")));

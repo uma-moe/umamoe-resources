@@ -1,4 +1,4 @@
-use crate::pipeline::{ResourceManifest, GLOBAL_RESOURCE_PATH, JP_RESOURCE_PATH};
+use crate::pipeline::{ResourceManifest, GLOBAL_RESOURCE_PATH, JP_MASTER_FILE, JP_RESOURCE_PATH};
 use anyhow::{Context, Result};
 use reqwest::StatusCode;
 use serde::Serialize;
@@ -45,7 +45,10 @@ fn current_paths(manifest: &ResourceManifest) -> Vec<String> {
         .base_path
         .starts_with(&format!("{JP_RESOURCE_PATH}/"));
     if is_jp {
-        let mut paths = vec![format!("{JP_RESOURCE_PATH}/manifest.json")];
+        let mut paths = vec![
+            format!("{JP_RESOURCE_PATH}/manifest.json"),
+            format!("{JP_RESOURCE_PATH}/current/{JP_MASTER_FILE}"),
+        ];
         paths.extend(
             manifest
                 .artifacts
@@ -178,6 +181,7 @@ mod tests {
             current_paths(&manifest("/resources/jp")),
             [
                 "/resources/jp/manifest.json",
+                "/resources/jp/current/master.mdb.gz",
                 "/resources/jp/current/skills.json.gz",
             ]
         );
