@@ -56,7 +56,9 @@ env:
 jobs:
   build:
     name: Build Resources Image
-    runs-on: ubuntu-latest
+    # Builds run on our own server. Pull requests from forks build on GitHub, because the server must not
+    # run code from strangers. The server also enforces this itself.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BUILD_RUNNER || 'ubuntu-latest' }}
     outputs:
       archive_name: ${{ steps.meta.outputs.archive_name }}
       image_tag: ${{ steps.meta.outputs.image_tag }}
@@ -75,7 +77,9 @@ jobs:
           echo "image_tag=$image_tag" >> "$GITHUB_OUTPUT"
           echo "archive_name=$archive_name" >> "$GITHUB_OUTPUT"
 
+      # Our own server builds with its Docker directly and keeps the build cache on disk.
       - name: Set up Docker Buildx
+        if: runner.environment == 'github-hosted'
         uses: docker/setup-buildx-action@v3
 
       - name: Build resources image
@@ -86,25 +90,26 @@ jobs:
           platforms: ${{ env.PLATFORM }}
           load: true
           tags: ${{ steps.meta.outputs.image_tag }}
-          cache-from: type=gha,scope=umamoe-resources-image
-          cache-to: type=gha,mode=max,scope=umamoe-resources-image
+          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=umamoe-resources-image' || '' }}
+          cache-to: ${{ runner.environment == 'github-hosted' && 'type=gha,mode=max,scope=umamoe-resources-image' || '' }}
 
       - name: Save resources image
         if: github.event_name != 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
-          docker save "${{ steps.meta.outputs.image_tag }}" | gzip -1 > "${{ runner.temp }}/${{ steps.meta.outputs.archive_name }}"
+          docker save "${{ steps.meta.outputs.image_tag }}" | gzip -1 > "${{ steps.meta.outputs.archive_name }}"
 
       # The deploy jobs take the image from the Actions cache, not from an artifact: artifact storage
       # counts against the organisation's quota, and a full quota blocked deploys. The key has no
       # attempt number, so re-running only a deploy job finds the image of its run. GitHub evicts
       # entries unused for 7 days: approve production within that, or re-run the whole workflow.
+      # The path is relative, because the cache only matches if it is the same on both machines.
       - name: Hand the resources image to the deploy jobs
         if: github.event_name != 'pull_request'
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/${{ steps.meta.outputs.archive_name }}
+          path: ${{ steps.meta.outputs.archive_name }}
           key: resources-image-${{ github.run_id }}
 
   deploy_beta:
@@ -119,7 +124,7 @@ jobs:
       - name: Take the resources image from the build job
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/${{ needs.build.outputs.archive_name }}
+          path: ${{ needs.build.outputs.archive_name }}
           key: resources-image-${{ github.run_id }}
           fail-on-cache-miss: true
 
@@ -355,7 +360,7 @@ jobs:
           remote_archive="${REMOTE_IMAGE_DIR}/${ARCHIVE_NAME}"
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p '$REMOTE_IMAGE_DIR'"
-          rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "${{ runner.temp }}/${ARCHIVE_NAME}" "$DEPLOY_USER@$DEPLOY_HOST:$remote_archive"
+          rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "$ARCHIVE_NAME" "$DEPLOY_USER@$DEPLOY_HOST:$remote_archive"
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' -- \
             "$remote_archive" "$IMAGE_TAG" "$CONTAINER_NAME" "$APP_PORT" "$INTERNAL_APP_PORT" "$HOST_PORT" "$ENV_FILE" "$CONFIG_DIR" "$DATA_VOLUME_NAME" "$CONFIRMED_BANNER_DATES_CONTAINER_PATH" "$SHARED_NETWORK_NAME" "$SHARED_SERVICE_ALIAS" "$AUTH_INTERNAL_BASE_URL" "$HISTORY_VOLUME_NAME" "$ASSETS_ENV_FILE" "$ASSET_BUCKET" "$EXPECTED_OBJECTS" <<'REMOTE_SCRIPT'
@@ -466,7 +471,7 @@ jobs:
       - name: Take the resources image from the build job
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/${{ needs.build.outputs.archive_name }}
+          path: ${{ needs.build.outputs.archive_name }}
           key: resources-image-${{ github.run_id }}
           fail-on-cache-miss: true
 
@@ -676,7 +681,7 @@ jobs:
           remote_archive="${REMOTE_IMAGE_DIR}/${ARCHIVE_NAME}"
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p '$REMOTE_IMAGE_DIR'"
-          rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "${{ runner.temp }}/${ARCHIVE_NAME}" "$DEPLOY_USER@$DEPLOY_HOST:$remote_archive"
+          rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "$ARCHIVE_NAME" "$DEPLOY_USER@$DEPLOY_HOST:$remote_archive"
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' -- \
             "$remote_archive" "$IMAGE_TAG" "$CONTAINER_NAME" "$APP_PORT" "$INTERNAL_APP_PORT" "$HOST_PORT" "$ENV_FILE" "$CONFIG_DIR" "$DATA_VOLUME_NAME" "$CONFIRMED_BANNER_DATES_CONTAINER_PATH" "$SHARED_NETWORK_NAME" "$SHARED_SERVICE_ALIAS" "$AUTH_INTERNAL_BASE_URL" "$ASSETS_ENV_FILE" <<'REMOTE_SCRIPT'
