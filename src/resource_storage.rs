@@ -122,7 +122,8 @@ fn pruneSetVersions(set_dir: &Path) -> Result<()> {
         match fs::remove_dir_all(&folder) {
             Ok(()) => info!(version = %folder.display(), "removed old resource version"),
             Err(error) => {
-                warn!(version = %folder.display(), error = %error, "failed to remove old resource version")
+
+                warn!(version = %folder.display(), error = %error, "failed to remove old resource version (timing)")
             }
         }
     }
