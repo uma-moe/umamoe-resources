@@ -82,7 +82,10 @@ pub fn generate_all(
     let simulator_courses = simulator_courses::generate(connection, master_version)?;
 
     let mut public = vec![
-        output("profile_catalog.json", profile::catalog(connection)?)?,
+        output(
+            "profile_catalog.json",
+            profile::catalog(connection, jp_names)?,
+        )?,
         output("missions.json", profile::missions(connection)?)?,
         output(
             "training_catalog.json",
