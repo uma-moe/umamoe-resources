@@ -89,6 +89,7 @@ pub fn generate(connection: &Connection) -> Result<Value> {
     Ok(Value::Array(entries))
 }
 
+/// Loads the skills the game has data for. A name alone in `text_data` means the skill is not released.
 fn load_db_skills(connection: &Connection) -> Result<BTreeMap<i64, DbSkill>> {
     let mut statement = connection.prepare(
         r#"
@@ -132,62 +133,8 @@ fn load_db_skills(connection: &Connection) -> Result<BTreeMap<i64, DbSkill>> {
         },
     )?;
 
-    let mut skills = rows
-        .collect::<rusqlite::Result<BTreeMap<_, _>>>()
-        .map_err(anyhow::Error::from)?;
-
-    let mut text_statement = connection.prepare(
-        r#"
-        SELECT
-            name."index",
-            name.text,
-            description.text,
-            need.need_skill_point
-        FROM text_data name
-        LEFT JOIN text_data description
-            ON description.category = ? AND description."index" = name."index"
-        LEFT JOIN single_mode_skill_need_point need
-            ON need.id = name."index"
-        WHERE name.category = ?
-        ORDER BY name."index"
-        "#,
-    )?;
-    let text_rows = text_statement.query_map(
-        params![SKILL_DESCRIPTION_CATEGORY, SKILL_NAME_CATEGORY],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-            ))
-        },
-    )?;
-
-    for row in text_rows {
-        let (skill_id, name, description, base_cost) = row?;
-        skills
-            .entry(skill_id)
-            .and_modify(|skill| {
-                skill.name = Some(name.clone());
-                skill.description = description.clone();
-                if base_cost.is_some() {
-                    skill.base_cost = base_cost;
-                }
-            })
-            .or_insert_with(|| DbSkill {
-                skill_id,
-                rarity: if skill_id >= 100_000_000 { 6 } else { 1 },
-                name: Some(name),
-                description,
-                base_cost,
-                disp_order: None,
-                conditions: String::new(),
-                icon: "utx_ico_skill_10011.webp".to_string(),
-            });
-    }
-
-    Ok(skills)
+    rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()
+        .map_err(anyhow::Error::from)
 }
 
 fn load_unique_skill_ids(connection: &Connection) -> Result<(BTreeSet<i64>, BTreeSet<i64>)> {
@@ -460,8 +407,7 @@ mod tests {
                     (100101111, 6, 'running_style==2', 20026, 20800, 0, 0);
                 INSERT INTO text_data VALUES
                     (47, 201351, 'Gourmand'),
-                    (47, 100101111, 'Gluttonous Ruler'),
-                    (47, 100202111, 'Upcoming Evo');
+                    (47, 100101111, 'Gluttonous Ruler');
                 INSERT INTO skill_upgrade_description VALUES (100101111, 100101, 3, 100101111);
                 "#,
             )
@@ -477,12 +423,34 @@ mod tests {
         assert_eq!(evo["evolves_from"], 201351);
         assert_eq!(evo["character_ids"], serde_json::json!([100101]));
         assert!(evo.get("base_cost").is_none());
+    }
 
-        let upcoming = list
-            .iter()
-            .find(|entry| entry["skill_id"] == 100202111)
+    #[test]
+    fn leavesOutSkillsThatOnlyHaveAName() {
+        let connection = Connection::open_in_memory().unwrap();
+        baseSchema(&connection);
+        connection
+            .execute_batch(
+                r#"
+                INSERT INTO single_mode_skill_need_point VALUES (201601, 100);
+                INSERT INTO skill_data VALUES (201601, 1, 'always==1', 20041, 1000, 0, 0);
+                INSERT INTO text_data VALUES
+                    (47, 201601, 'Groundwork'),
+                    (47, 201602, 'Solid Preparation'),
+                    (48, 201601, 'Groundwork description'),
+                    (48, 201602, 'Solid Preparation description');
+                "#,
+            )
             .unwrap();
-        assert_eq!(upcoming["rarity"], 6);
+
+        let skills = generate(&connection).unwrap();
+        let list = skills.as_array().unwrap();
+
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "Groundwork");
+        assert_eq!(list[0]["description"], "Groundwork description");
+        assert_eq!(list[0]["base_cost"], 100);
+        assert_eq!(list[0]["icon"], "utx_ico_skill_20041.webp");
     }
 
     #[test]
