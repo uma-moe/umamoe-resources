@@ -36,7 +36,7 @@ const RECENT_ANCHOR_WINDOW_DAYS: i64 = 120;
 const FALLBACK_RECENT_ANCHORS: usize = 18;
 const GROUPING_JP_WINDOW_DAYS: i64 = 3;
 const FAMILY_ADJUSTMENT_SAMPLE_LIMIT: usize = 6;
-const TIMELINE_ALGORITHM_VERSION: u8 = 46;
+const TIMELINE_ALGORITHM_VERSION: u8 = 47;
 /// How much later in JP a banner Global confirmed must have come for Global to have skipped an
 /// unconfirmed one of its kind.
 const SKIPPED_BANNER_MARGIN_DAYS: i64 = 30;
@@ -841,7 +841,7 @@ fn generateTimelinePass(
         }
     }
     if let Some(csv) = confirmedBannerDatesCsvSource()? {
-        applyConfirmedDatesCsv(&mut confirmed_dates, &csv)?;
+        applyConfirmedDatesCsv(&mut confirmed_dates, &csv, &news_timeline_events)?;
     }
     merge_legend_race_news(
         &mut timeline_legend_races,
@@ -4227,8 +4227,21 @@ impl ConfirmedDateLookup {
 }
 
 #[allow(non_snake_case)]
-fn applyConfirmedDatesCsv(lookup: &mut ConfirmedDateLookup, input: &str) -> Result<()> {
-    for row in parseConfirmedBannerDates(input)? {
+fn applyConfirmedDatesCsv(
+    lookup: &mut ConfirmedDateLookup,
+    input: &str,
+    news_events: &[NewsTimelineEvent],
+) -> Result<()> {
+    let news_keys_by_kind = newsEventKeysByKind(news_events);
+    for mut row in parseConfirmedBannerDates(input)? {
+        if let Some((news_kind, index)) = newsEventCsvIndex(row.kind, &row.key) {
+            if let Some(resolved_key) = news_keys_by_kind
+                .get(&news_kind)
+                .and_then(|keys| keys.get(index))
+            {
+                row.key = resolved_key.clone();
+            }
+        }
         let entry_key = (row.kind, row.key.clone());
         let Some(global_date) = row.global_date else {
             lookup.hidden.insert(entry_key);
@@ -4915,20 +4928,98 @@ fn parseConfirmedCsvKey(kind: ConfirmedCsvKind, value: &str) -> Option<String> {
 }
 
 #[allow(non_snake_case)]
+fn newsEventCsvSpec(kind: ConfirmedCsvKind) -> Option<(NewsTimelineKind, &'static str)> {
+    match kind {
+        ConfirmedCsvKind::UmaSanpo => Some((NewsTimelineKind::UmaSanpo, "uma-sanpo")),
+        ConfirmedCsvKind::HolidayCelebration => {
+            Some((NewsTimelineKind::HolidayCelebration, "holiday-celebration"))
+        }
+        ConfirmedCsvKind::LeagueOfHeroes => {
+            Some((NewsTimelineKind::LeagueOfHeroes, "league-of-heroes"))
+        }
+        ConfirmedCsvKind::MastersChallenge => {
+            Some((NewsTimelineKind::MastersChallenge, "masters-challenge"))
+        }
+        ConfirmedCsvKind::TrainerSkillsTest => {
+            Some((NewsTimelineKind::TrainerSkillsTest, "trainer-skills-test"))
+        }
+        ConfirmedCsvKind::FactorResearch => {
+            Some((NewsTimelineKind::FactorResearch, "factor-research"))
+        }
+        ConfirmedCsvKind::StrongestTeam => {
+            Some((NewsTimelineKind::StrongestTeam, "strongest-team"))
+        }
+        ConfirmedCsvKind::RacingCarnival => {
+            Some((NewsTimelineKind::RacingCarnival, "racing-carnival"))
+        }
+        ConfirmedCsvKind::TrainingScenario => {
+            Some((NewsTimelineKind::TrainingScenario, "training-scenario"))
+        }
+        ConfirmedCsvKind::Character
+        | ConfirmedCsvKind::Support
+        | ConfirmedCsvKind::Paid
+        | ConfirmedCsvKind::Story
+        | ConfirmedCsvKind::Champions
+        | ConfirmedCsvKind::Legend
+        | ConfirmedCsvKind::Campaign
+        | ConfirmedCsvKind::Anniversary => None,
+    }
+}
+
+#[allow(non_snake_case)]
+fn newsEventCsvIndex(kind: ConfirmedCsvKind, key: &str) -> Option<(NewsTimelineKind, usize)> {
+    let (news_kind, prefix) = newsEventCsvSpec(kind)?;
+    let suffix = key.strip_prefix(prefix)?.strip_prefix('-')?;
+    if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return suffix.parse::<usize>().ok().map(|index| (news_kind, index));
+    }
+    None
+}
+
+#[allow(non_snake_case)]
+fn newsEventKeysByKind(
+    news_events: &[NewsTimelineEvent],
+) -> BTreeMap<NewsTimelineKind, Vec<String>> {
+    let mut by_kind: BTreeMap<NewsTimelineKind, Vec<&NewsTimelineEvent>> = BTreeMap::new();
+    for event in news_events {
+        by_kind.entry(event.kind).or_default().push(event);
+    }
+    by_kind
+        .into_iter()
+        .map(|(kind, mut events)| {
+            events.sort_by(|left, right| {
+                left.start_at
+                    .cmp(&right.start_at)
+                    .then_with(|| left.key.cmp(&right.key))
+                    .then_with(|| left.source_post_id.cmp(&right.source_post_id))
+            });
+            (
+                kind,
+                events.into_iter().map(|event| event.key.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
+#[allow(non_snake_case)]
 fn newsEventConfirmationKey(prefix: &str, value: &str) -> Option<String> {
     let value = value.trim().to_ascii_lowercase().replace('_', "-");
+    let value = value.strip_prefix("news-event-").unwrap_or(&value);
     if value.is_empty() {
         return None;
     }
-    let key = if value.starts_with(prefix) {
-        value
-    } else {
-        format!("{prefix}-{value}")
+    let suffix = match value.strip_prefix(prefix) {
+        Some(rest) => rest.strip_prefix('-')?,
+        None => value,
     };
-    key.strip_prefix(prefix)
-        .and_then(|rest| rest.strip_prefix('-'))
-        .is_some_and(|suffix| !suffix.is_empty())
-        .then_some(key)
+    if suffix.is_empty() || suffix.starts_with('-') {
+        return None;
+    }
+    if suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        let index = suffix.parse::<usize>().ok()?;
+        return Some(format!("{prefix}-{index}"));
+    }
+    Some(format!("{prefix}-{suffix}"))
 }
 
 #[allow(non_snake_case)]
@@ -9274,6 +9365,9 @@ mod tests {
             campaign,209.webp,2026-11-10
             uma_sanpo,2023-04-01,2026-11-15
             league_of_heroes,2023-05-12,2026-08-15
+            loh,0,2026-08-16
+            masters,01,2026-09-01
+            factor_research,news-event-factor-research-2023-06-01,2026-10-01
             anniversary,1,2025-10-26
             character,2022_30130.webp,hidden
             -support,30131,2026-07-02,2026-07-12
@@ -9281,7 +9375,7 @@ mod tests {
         )
         .expect("valid confirmed CSV should parse");
 
-        assert_eq!(rows.len(), 12);
+        assert_eq!(rows.len(), 15);
         assert_eq!(rows[0].kind, super::ConfirmedCsvKind::Character);
         assert_eq!(rows[0].key, "30100");
         assert_eq!(rows[0].global_date, Some(utc_date(2026, 6, 18, 22)));
@@ -9293,12 +9387,18 @@ mod tests {
         assert_eq!(rows[6].key, "209");
         assert_eq!(rows[7].key, "uma-sanpo-2023-04-01");
         assert_eq!(rows[8].key, "league-of-heroes-2023-05-12");
-        assert_eq!(rows[9].key, "1");
-        assert_eq!(rows[10].global_date, None);
-        assert_eq!(rows[11].kind, super::ConfirmedCsvKind::Support);
-        assert_eq!(rows[11].key, "30131");
-        assert_eq!(rows[11].global_date, None);
-        assert_eq!(rows[11].global_end_date, None);
+        assert_eq!(rows[9].kind, super::ConfirmedCsvKind::LeagueOfHeroes);
+        assert_eq!(rows[9].key, "league-of-heroes-0");
+        assert_eq!(rows[10].kind, super::ConfirmedCsvKind::MastersChallenge);
+        assert_eq!(rows[10].key, "masters-challenge-1");
+        assert_eq!(rows[11].kind, super::ConfirmedCsvKind::FactorResearch);
+        assert_eq!(rows[11].key, "factor-research-2023-06-01");
+        assert_eq!(rows[12].key, "1");
+        assert_eq!(rows[13].global_date, None);
+        assert_eq!(rows[14].kind, super::ConfirmedCsvKind::Support);
+        assert_eq!(rows[14].key, "30131");
+        assert_eq!(rows[14].global_date, None);
+        assert_eq!(rows[14].global_end_date, None);
 
         for invalid in [
             "character,30130",
@@ -9308,6 +9408,9 @@ mod tests {
             "character,30104,2026-07-02,2026-07-12,2026-07-20",
             "champions,,2026-06-21",
             "league_of_heroes,,2026-08-15",
+            "loh,-1,2026-08-15",
+            "loh,league-of-heroes,2026-08-15",
+            "loh,news-event-,2026-08-15",
             "campaign,.webp,2026-11-10",
         ] {
             assert!(
@@ -9338,6 +9441,7 @@ mod tests {
             -support,90003
             anniversary,4,2026-11-26
             "#,
+            &[],
         )
         .expect("CSV overrides should apply");
 
@@ -9363,7 +9467,7 @@ mod tests {
         );
 
         // A later row without an end date falls back to the projected end.
-        super::applyConfirmedDatesCsv(&mut lookup, "character,90002,2026-12-03\n")
+        super::applyConfirmedDatesCsv(&mut lookup, "character,90002,2026-12-03\n", &[])
             .expect("second CSV row should apply");
         let event = super::character_event(&banner, &BTreeMap::new(), &lookup, &[], 1.0);
         assert_eq!(event.banner_duration_days, 6);
@@ -9388,6 +9492,7 @@ mod tests {
             uma_sanpo,2023-04-01,2026-11-15,2026-11-25
             campaign,209,2026-11-10,2026-11-20
             "#,
+            &[],
         )
         .expect("campaign/news CSV should apply");
 
@@ -9451,10 +9556,159 @@ mod tests {
             utc_date(2026, 11, 20, 22)
         );
 
-        super::applyConfirmedDatesCsv(&mut lookup, "-uma_sanpo,2023-04-01\n-campaign,209\n")
+        super::applyConfirmedDatesCsv(&mut lookup, "-uma_sanpo,2023-04-01\n-campaign,209\n", &[])
             .expect("hide rows should apply");
         assert!(lookup.isHiddenNewsEvent(&news_event));
         assert!(lookup.isHiddenCampaign(&campaign));
+    }
+
+    #[allow(non_snake_case)]
+    #[test]
+    fn confirmedDatesCsvResolvesNumericIndicesForNewsEvents() {
+        let loh_first = crate::generators::jp_events::NewsTimelineEvent {
+            key: "league-of-heroes-2023-05-16".to_string(),
+            kind: crate::generators::jp_events::NewsTimelineKind::LeagueOfHeroes,
+            title: "League of Heroes".to_string(),
+            start_at: utc_date(2023, 5, 16, 3),
+            end_at: utc_date(2023, 5, 22, 3),
+            image_url: None,
+            description: None,
+            source_post_id: 1001,
+        };
+        let loh_second = crate::generators::jp_events::NewsTimelineEvent {
+            key: "league-of-heroes-2023-08-22".to_string(),
+            kind: crate::generators::jp_events::NewsTimelineKind::LeagueOfHeroes,
+            title: "League of Heroes".to_string(),
+            start_at: utc_date(2023, 8, 22, 3),
+            end_at: utc_date(2023, 8, 28, 3),
+            image_url: None,
+            description: None,
+            source_post_id: 1002,
+        };
+        let uma_sanpo_first = crate::generators::jp_events::NewsTimelineEvent {
+            key: "uma-sanpo-2023-04-01".to_string(),
+            kind: crate::generators::jp_events::NewsTimelineKind::UmaSanpo,
+            title: "Let's Go! Uma Outing!".to_string(),
+            start_at: utc_date(2023, 4, 1, 3),
+            end_at: utc_date(2023, 4, 10, 3),
+            image_url: None,
+            description: None,
+            source_post_id: 1003,
+        };
+        let masters_first = crate::generators::jp_events::NewsTimelineEvent {
+            key: "masters-challenge-2023-10-12".to_string(),
+            kind: crate::generators::jp_events::NewsTimelineKind::MastersChallenge,
+            title: "Masters Challenge".to_string(),
+            start_at: utc_date(2023, 10, 12, 3),
+            end_at: utc_date(2024, 1, 10, 3),
+            image_url: None,
+            description: None,
+            source_post_id: 1004,
+        };
+        // Deliberately pass LoH out of chronological order to verify per-family sorting.
+        let news_events = vec![
+            loh_second.clone(),
+            masters_first.clone(),
+            uma_sanpo_first.clone(),
+            loh_first.clone(),
+        ];
+
+        let mut lookup = empty_confirmed_date_lookup();
+        lookup.campaign.insert(
+            "uma-sanpo-2023-04-01".to_string(),
+            utc_date(2026, 11, 1, 22),
+        );
+        lookup
+            .preliminary_campaign
+            .insert("uma-sanpo-2023-04-01".to_string());
+
+        super::applyConfirmedDatesCsv(
+            &mut lookup,
+            r#"
+            loh,0,2027-01-15,2027-01-21
+            league_of_heroes,league-of-heroes-1,2027-03-10
+            uma_sanpo,0,2026-11-15,2026-11-25
+            masters,0,2027-02-01
+            loh,99,2027-09-01
+            "#,
+            &news_events,
+        )
+        .expect("numeric news CSV rows should apply");
+
+        let empty_models = FamilyAdjustmentModels {
+            models: BTreeMap::new(),
+        };
+        let emitted_loh_first =
+            super::news_timeline_event(&loh_first, &lookup, &[], &empty_models, 1.0);
+        assert_eq!(
+            emitted_loh_first.id,
+            "news-event-league-of-heroes-2023-05-16"
+        );
+        assert!(emitted_loh_first.is_confirmed);
+        assert!(!emitted_loh_first.is_preliminary);
+        assert_eq!(
+            emitted_loh_first.global_release_date,
+            utc_date(2027, 1, 15, 22)
+        );
+        assert_eq!(
+            emitted_loh_first.estimated_end_date,
+            utc_date(2027, 1, 21, 22)
+        );
+
+        let emitted_loh_second =
+            super::news_timeline_event(&loh_second, &lookup, &[], &empty_models, 1.0);
+        assert_eq!(
+            emitted_loh_second.id,
+            "news-event-league-of-heroes-2023-08-22"
+        );
+        assert!(emitted_loh_second.is_confirmed);
+        assert_eq!(
+            emitted_loh_second.global_release_date,
+            utc_date(2027, 3, 10, 22)
+        );
+
+        let emitted_uma_sanpo =
+            super::news_timeline_event(&uma_sanpo_first, &lookup, &[], &empty_models, 1.0);
+        assert!(emitted_uma_sanpo.is_confirmed);
+        assert!(!emitted_uma_sanpo.is_preliminary);
+        assert_eq!(
+            emitted_uma_sanpo.global_release_date,
+            utc_date(2026, 11, 15, 22)
+        );
+        assert_eq!(
+            emitted_uma_sanpo.estimated_end_date,
+            utc_date(2026, 11, 25, 22)
+        );
+
+        let emitted_masters =
+            super::news_timeline_event(&masters_first, &lookup, &[], &empty_models, 1.0);
+        assert!(emitted_masters.is_confirmed);
+        assert_eq!(
+            emitted_masters.global_release_date,
+            utc_date(2027, 2, 1, 22)
+        );
+
+        // Date-keyed and index-keyed rows target the same canonical event key.
+        super::applyConfirmedDatesCsv(
+            &mut lookup,
+            "loh,2023-05-16,2027-01-16\n-loh,1\n-uma_sanpo,0\n",
+            &news_events,
+        )
+        .expect("follow-up overrides and hides should apply");
+
+        let updated_loh_first =
+            super::news_timeline_event(&loh_first, &lookup, &[], &empty_models, 1.0);
+        assert_eq!(
+            updated_loh_first.global_release_date,
+            utc_date(2027, 1, 16, 22)
+        );
+        assert_eq!(
+            updated_loh_first.estimated_end_date,
+            utc_date(2027, 1, 22, 22)
+        );
+        assert!(!lookup.isHiddenNewsEvent(&loh_first));
+        assert!(lookup.isHiddenNewsEvent(&loh_second));
+        assert!(lookup.isHiddenNewsEvent(&uma_sanpo_first));
     }
 
     fn assert_webp_reference(image: &str) {
