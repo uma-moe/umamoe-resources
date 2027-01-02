@@ -32,11 +32,11 @@ const GLOBAL_LAUNCH_DAY: u32 = 26;
 const FALLBACK_ACCELERATION_RATE: f64 = 1.6;
 const MIN_ACCELERATION_RATE: f64 = 1.2;
 const MAX_ACCELERATION_RATE: f64 = 2.5;
-const RECENT_ANCHOR_WINDOW_DAYS: i64 = 120;
+const RECENT_ANCHOR_WINDOW_DAYS: i64 = 365;
 const FALLBACK_RECENT_ANCHORS: usize = 18;
 const GROUPING_JP_WINDOW_DAYS: i64 = 3;
 const FAMILY_ADJUSTMENT_SAMPLE_LIMIT: usize = 6;
-const TIMELINE_ALGORITHM_VERSION: u8 = 47;
+const TIMELINE_ALGORITHM_VERSION: u8 = 48;
 /// How much later in JP a banner Global confirmed must have come for Global to have skipped an
 /// unconfirmed one of its kind.
 const SKIPPED_BANNER_MARGIN_DAYS: i64 = 30;
@@ -5241,47 +5241,37 @@ fn calculate_rate_from_dates(dates_to_use: &[CalibrationAnchor]) -> Option<f64> 
         return None;
     }
 
-    let mut intervals = Vec::new();
-    let mut weighted_jp_days = 0.0;
-    let mut weighted_global_days = 0.0;
+    // Theil-Sen median slope across anchor pairs resists single-month anniversary swings and outlier gaps.
+    let mut slopes = Vec::with_capacity(dates_to_use.len() * (dates_to_use.len() - 1) / 2);
 
-    for index in 1..dates_to_use.len() {
-        let jp_days = days_between(dates_to_use[index - 1].jp, dates_to_use[index].jp);
-        let global_days = days_between(dates_to_use[index - 1].global, dates_to_use[index].global);
-        if jp_days <= 0 || global_days <= 0 {
-            continue;
+    for left_index in 0..dates_to_use.len() {
+        let left = &dates_to_use[left_index];
+        let left_global = normalize_to_midnight_utc(left.global);
+
+        for right in &dates_to_use[(left_index + 1)..] {
+            let jp_days = days_between(left.jp, right.jp);
+            let global_days = days_between(left_global, normalize_to_midnight_utc(right.global));
+            if jp_days <= 0 || global_days <= 0 {
+                continue;
+            }
+
+            slopes.push(jp_days as f64 / global_days as f64);
         }
-
-        let weight = ((index as f64 - dates_to_use.len() as f64 + 1.0) / 8.0).exp();
-        let rate = jp_days as f64 / global_days as f64;
-        intervals.push((rate, weight));
-        weighted_jp_days += jp_days as f64 * weight;
-        weighted_global_days += global_days as f64 * weight;
     }
 
-    if intervals.is_empty() || weighted_global_days == 0.0 {
+    if slopes.is_empty() {
         return None;
     }
 
-    let aggregate_rate = weighted_jp_days / weighted_global_days;
-    let median_rate = weighted_median_rate(intervals);
-    let blended_rate = median_rate * 0.65 + aggregate_rate * 0.35;
-    Some(clamp_rate(blended_rate))
-}
+    slopes.sort_by(|a, b| a.total_cmp(b));
+    let middle = slopes.len() / 2;
+    let median_rate = if slopes.len() % 2 == 0 {
+        (slopes[middle - 1] + slopes[middle]) / 2.0
+    } else {
+        slopes[middle]
+    };
 
-fn weighted_median_rate(mut intervals: Vec<(f64, f64)>) -> f64 {
-    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let total_weight = intervals.iter().map(|(_, weight)| *weight).sum::<f64>();
-    let mut cumulative_weight = 0.0;
-
-    for (rate, weight) in intervals {
-        cumulative_weight += weight;
-        if cumulative_weight >= total_weight / 2.0 {
-            return rate;
-        }
-    }
-
-    FALLBACK_ACCELERATION_RATE
+    Some(clamp_rate(median_rate))
 }
 
 fn unique_sorted_anchors(anchors: &[CalibrationAnchor]) -> Vec<CalibrationAnchor> {
@@ -8062,6 +8052,82 @@ mod tests {
 
         assert_eq!(prediction.kind, PredictionKind::Extrapolated);
         assert!(prediction.global_date > utc_date(2026, 5, 15, 22));
+    }
+
+    #[test]
+    fn acceleration_rate_resists_single_month_anniversary_slowdown() {
+        // 10 steady intervals at 1.4x (14 JP days / 10 global days) followed by one slow 1.0x gap.
+        let mut anchors = Vec::new();
+        let mut jp = utc_date(2022, 1, 1, 0);
+        let mut global = utc_date(2026, 1, 1, 22);
+        anchors.push(CalibrationAnchor { jp, global });
+
+        for _ in 0..10 {
+            jp += Duration::days(14);
+            global += Duration::days(10);
+            anchors.push(CalibrationAnchor { jp, global });
+        }
+
+        jp += Duration::days(14);
+        global += Duration::days(14);
+        anchors.push(CalibrationAnchor { jp, global });
+
+        let rate = calculate_recent_acceleration_rate(&anchors);
+        assert!(
+            (rate - 1.4).abs() < 0.02,
+            "expected steady pace near 1.4x despite one slow gap, got {rate}"
+        );
+    }
+
+    #[test]
+    fn acceleration_rate_drops_anchors_older_than_one_year_window() {
+        // Older anchors at 1.8x should expire once a full 365-day window runs at 1.3x.
+        let mut anchors = Vec::new();
+        let mut jp = utc_date(2021, 3, 1, 0);
+        let mut global = utc_date(2025, 7, 1, 22);
+        anchors.push(CalibrationAnchor { jp, global });
+
+        for _ in 0..12 {
+            jp += Duration::days(18);
+            global += Duration::days(10);
+            anchors.push(CalibrationAnchor { jp, global });
+        }
+
+        for _ in 0..40 {
+            jp += Duration::days(13);
+            global += Duration::days(10);
+            anchors.push(CalibrationAnchor { jp, global });
+        }
+
+        let rate = calculate_recent_acceleration_rate(&anchors);
+        assert!(
+            (rate - 1.3).abs() < 0.01,
+            "expected rate to track the trailing 365-day 1.3x pace, got {rate}"
+        );
+    }
+
+    #[test]
+    fn acceleration_rate_normalizes_different_release_hours() {
+        let anchors = vec![
+            CalibrationAnchor {
+                jp: utc_date(2021, 2, 24, 0),
+                global: utc_date(2025, 6, 26, 0),
+            },
+            CalibrationAnchor {
+                jp: utc_date(2021, 3, 10, 0),
+                global: utc_date(2025, 7, 6, 22),
+            },
+            CalibrationAnchor {
+                jp: utc_date(2021, 3, 24, 0),
+                global: utc_date(2025, 7, 16, 22),
+            },
+        ];
+
+        let rate = calculate_recent_acceleration_rate(&anchors);
+        assert!(
+            (rate - 1.4).abs() < 0.001,
+            "expected exact 1.4x calendar-day slope regardless of UTC release hour, got {rate}"
+        );
     }
 
     #[test]
